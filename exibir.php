@@ -20,6 +20,15 @@ foreach ($grupos as $original => $similares) {
     }
 }
 
+$permitidosLote = $_SESSION['preview_lote_permitidos'] ?? [];
+if (is_array($permitidosLote)) {
+    foreach ($permitidosLote as $caminhoPermitido => $ativo) {
+        if ($ativo) {
+            $permitidos[$caminhoPermitido] = true;
+        }
+    }
+}
+
 if (!isset($permitidos[$caminho])) {
     exit;
 }

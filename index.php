@@ -443,6 +443,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $diretorioAtual = $dir;
             $thresholdAtual = $threshold;
+            $_SESSION['preview_lote_permitidos'] = [];
             $_SESSION['analise_lote'] = iniciarEstadoAnaliseLote($dir, $threshold);
         }
 
@@ -458,6 +459,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $resultadoLote = processarProximoLoteAnalise($estado);
         $_SESSION['analise_lote'] = $estado;
 
+        if (!empty($resultadoLote['duplicatas']) && is_array($resultadoLote['duplicatas'])) {
+            if (empty($_SESSION['preview_lote_permitidos']) || !is_array($_SESSION['preview_lote_permitidos'])) {
+                $_SESSION['preview_lote_permitidos'] = [];
+            }
+
+            foreach ($resultadoLote['duplicatas'] as $dup) {
+                if (isset($dup['original']) && is_string($dup['original'])) {
+                    $_SESSION['preview_lote_permitidos'][$dup['original']] = true;
+                }
+                if (isset($dup['similar']) && is_string($dup['similar'])) {
+                    $_SESSION['preview_lote_permitidos'][$dup['similar']] = true;
+                }
+            }
+        }
+
         if (!empty($resultadoLote['done'])) {
             $_SESSION['grupos'] = $estado['grupos'] ?? [];
             $_SESSION['diretorio_analisado'] = $estado['diretorio'] ?? '';
@@ -466,6 +482,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . '. Grupos: ' . count($_SESSION['grupos'])
                 . '. Similares: ' . (int) ($estado['total_similares'] ?? 0) . '.';
             unset($_SESSION['analise_lote']);
+            unset($_SESSION['preview_lote_permitidos']);
         }
 
         responderJsonAnalise($resultadoLote);
@@ -794,12 +811,43 @@ foreach ($grupos as $similares) {
         }
 
         .painel-duplicidades-tempo-real li {
-            padding: 6px 0;
+            padding: 8px 0;
             border-bottom: 1px dashed #cfe1f0;
         }
 
         .painel-duplicidades-tempo-real li:last-child {
             border-bottom: 0;
+        }
+
+        .preview-duplicidade-item {
+            display: grid;
+            grid-template-columns: 72px 72px 1fr;
+            gap: 10px;
+            align-items: center;
+        }
+
+        .preview-duplicidade-thumb {
+            width: 72px;
+            height: 72px;
+            object-fit: cover;
+            border-radius: 8px;
+            border: 1px solid #c9ddef;
+            background: #e8f3ff;
+            cursor: zoom-in;
+        }
+
+        .preview-duplicidade-meta {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            min-width: 0;
+        }
+
+        .preview-duplicidade-meta strong,
+        .preview-duplicidade-meta small {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .detalhes-progresso {
@@ -1128,7 +1176,7 @@ function marcarTodos(marcar) {
     });
 }
 
-function appendDuplicidadeTempoReal(msg) {
+function appendDuplicidadeTempoReal(entrada) {
     var painel = document.getElementById('painelDuplicidadesTempoReal');
     var lista = document.getElementById('listaDuplicidadesTempoReal');
     if (!painel || !lista) {
@@ -1137,11 +1185,67 @@ function appendDuplicidadeTempoReal(msg) {
 
     painel.style.display = 'block';
     var item = document.createElement('li');
-    item.textContent = msg;
+
+    if (entrada && typeof entrada === 'object') {
+        var original = String(entrada.original || '');
+        var similar = String(entrada.similar || '');
+        var distancia = Number(entrada.distancia || 0);
+
+        var caixa = document.createElement('div');
+        caixa.className = 'preview-duplicidade-item';
+
+        var thumbOriginal = document.createElement('img');
+        thumbOriginal.className = 'preview-duplicidade-thumb imagem-ampliavel';
+        thumbOriginal.loading = 'lazy';
+        thumbOriginal.alt = 'Preview da imagem original';
+        thumbOriginal.src = 'exibir.php?img=' + encodeURIComponent(original);
+        thumbOriginal.dataset.legenda = obterNomeArquivo(original);
+
+        var thumbSimilar = document.createElement('img');
+        thumbSimilar.className = 'preview-duplicidade-thumb imagem-ampliavel';
+        thumbSimilar.loading = 'lazy';
+        thumbSimilar.alt = 'Preview da imagem similar';
+        thumbSimilar.src = 'exibir.php?img=' + encodeURIComponent(similar);
+        thumbSimilar.dataset.legenda = obterNomeArquivo(similar);
+
+        var meta = document.createElement('div');
+        meta.className = 'preview-duplicidade-meta';
+
+        var linha1 = document.createElement('strong');
+        linha1.textContent = obterNomeArquivo(original) + ' ~ ' + obterNomeArquivo(similar);
+
+        var linha2 = document.createElement('small');
+        linha2.textContent = 'Distancia: ' + distancia;
+
+        meta.appendChild(linha1);
+        meta.appendChild(linha2);
+        caixa.appendChild(thumbOriginal);
+        caixa.appendChild(thumbSimilar);
+        caixa.appendChild(meta);
+        item.appendChild(caixa);
+    } else {
+        item.textContent = String(entrada || 'Duplicidade encontrada.');
+    }
+
     lista.prepend(item);
 
     while (lista.children.length > 140) {
         lista.removeChild(lista.lastChild);
+    }
+
+    var lightboxOverlay = document.getElementById('lightboxOverlay');
+    var lightboxImagem = document.getElementById('lightboxImagem');
+    var lightboxLegenda = document.getElementById('lightboxLegenda');
+
+    if (lightboxOverlay && lightboxImagem && lightboxLegenda) {
+        item.querySelectorAll('.imagem-ampliavel').forEach(function (miniatura) {
+            miniatura.addEventListener('click', function () {
+                lightboxOverlay.classList.add('ativo');
+                lightboxOverlay.setAttribute('aria-hidden', 'false');
+                lightboxImagem.src = miniatura.src;
+                lightboxLegenda.textContent = miniatura.dataset.legenda || miniatura.alt || '';
+            });
+        });
     }
 }
 
@@ -1295,10 +1399,7 @@ async function iniciarAnaliseVisual(evento) {
 
         if (Array.isArray(retorno.duplicatas)) {
             retorno.duplicatas.forEach(function (dup) {
-                var nomeOrig = obterNomeArquivo(dup.original || '');
-                var nomeSim = obterNomeArquivo(dup.similar || '');
-                var dist = Number(dup.distancia || 0);
-                appendDuplicidadeTempoReal(nomeOrig + ' ~ ' + nomeSim + ' (distancia: ' + dist + ')');
+                appendDuplicidadeTempoReal(dup);
             });
         }
     }
