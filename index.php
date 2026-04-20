@@ -1,0 +1,1481 @@
+<?php
+session_start();
+include 'funcoes.php';
+
+if (empty($_SESSION['csrf_token'])) {
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+}
+
+$csrfToken = $_SESSION['csrf_token'];
+
+$grupos = $_SESSION['grupos'] ?? [];
+$diretorioAtual = $_SESSION['diretorio_analisado'] ?? '';
+$thresholdAtual = $_SESSION['threshold_analisado'] ?? 5;
+
+$filtroDistanciaAtual = isset($_SESSION['filtro_distancia']) ? (int) $_SESSION['filtro_distancia'] : (int) $thresholdAtual;
+$filtroDistanciaAtual = max(0, min(64, $filtroDistanciaAtual));
+
+$ordenacoesPermitidas = ['padrao', 'distancia_asc', 'tamanho_desc', 'tamanho_asc', 'data_desc', 'data_asc'];
+$ordenacaoAtual = $_SESSION['ordenacao_cards'] ?? 'padrao';
+if (!in_array($ordenacaoAtual, $ordenacoesPermitidas, true)) {
+    $ordenacaoAtual = 'padrao';
+}
+
+function executarAnaliseDiretorio($dir, $threshold, $onEvento = null) {
+    $emitir = function (array $evento) use ($onEvento) {
+        if (is_callable($onEvento)) {
+            $onEvento($evento);
+        }
+    };
+
+    $arquivos = listarImagensRecursivamente($dir);
+    $totalEncontrado = count($arquivos);
+
+    $emitir([
+        'type' => 'status',
+        'mensagem' => 'Carregando cache de hashes...',
+    ]);
+
+    $cache = carregarCacheHashes();
+    $hashesCache = 0;
+    $hashesNovos = 0;
+
+    // Verificar quantos já estão em cache para ajustar feedback
+    foreach ($arquivos as $arquivo) {
+        if (isset($cache[chaveCache($arquivo)])) {
+            $hashesCache++;
+        } else {
+            $hashesNovos++;
+        }
+    }
+
+    if ($hashesNovos > 0) {
+        $emitir([
+            'type' => 'status',
+            'mensagem' => 'Hash: ' . $hashesCache . ' em cache, ' . $hashesNovos . ' novos para calcular...',
+        ]);
+    } else {
+        $emitir([
+            'type' => 'status',
+            'mensagem' => 'Todos os ' . $hashesCache . ' hashes carregados do cache. Iniciando comparacao...',
+        ]);
+    }
+
+    // Processar em lotes para emitir progresso durante hash de novos arquivos
+    $hashes = [];
+    $processados = 0;
+    $lote = 20;
+    $totalArquivos = count($arquivos);
+
+    for ($offset = 0; $offset < $totalArquivos; $offset += $lote) {
+        $fatia = array_slice($arquivos, $offset, $lote);
+        $hashesLote = gerarHashesComCache($fatia, $cache);
+        foreach ($hashesLote as $arq => $h) {
+            $hashes[$arq] = $h;
+        }
+        $processados = min($offset + $lote, $totalArquivos);
+
+        if ($totalArquivos > 0) {
+            $progresso = (int) floor(($processados / $totalArquivos) * 60);
+            $ultimoArquivo = end($fatia);
+            $emitir([
+                'type' => 'hash_file',
+                'arquivo' => $ultimoArquivo !== false ? $ultimoArquivo : '',
+                'processados' => $processados,
+                'total' => $totalArquivos,
+            ]);
+            $emitir([
+                'type' => 'progress',
+                'percentual' => max(1, min(60, $progresso)),
+                'fase' => 'hash',
+                'processados' => $processados,
+                'total' => $totalArquivos,
+            ]);
+        }
+    }
+
+    $grupos = [];
+    $listaArquivos = array_keys($hashes);
+    $total = count($listaArquivos);
+    $usados = [];
+    $indiceBandas = [];
+    $totalSimilares = 0;
+
+    $quantidadeBandas = calcularQuantidadeBandas($threshold, 64);
+
+    foreach ($listaArquivos as $indiceArquivo => $arquivoLista) {
+        $bandas = dividirHashEmBandas($hashes[$arquivoLista], $quantidadeBandas);
+        foreach ($bandas as $idxBanda => $valorBanda) {
+            $indiceBandas[$idxBanda][$valorBanda][] = $indiceArquivo;
+        }
+    }
+
+    $emitir([
+        'type' => 'status',
+        'mensagem' => 'Comparando imagens parecidas...',
+    ]);
+
+    for ($i = 0; $i < $total; $i++) {
+        if (isset($usados[$i])) {
+            continue;
+        }
+
+        $grupo = [];
+        $img1 = $listaArquivos[$i];
+        $hash1 = $hashes[$img1];
+        $candidatos = [];
+        $bandasImg1 = dividirHashEmBandas($hash1, $quantidadeBandas);
+
+        foreach ($bandasImg1 as $idxBanda => $valorBanda) {
+            if (!isset($indiceBandas[$idxBanda][$valorBanda])) {
+                continue;
+            }
+
+            foreach ($indiceBandas[$idxBanda][$valorBanda] as $indiceCandidato) {
+                if ($indiceCandidato <= $i || isset($usados[$indiceCandidato])) {
+                    continue;
+                }
+
+                $candidatos[$indiceCandidato] = true;
+            }
+        }
+
+        $emitir([
+            'type' => 'compare_file',
+            'arquivo' => $img1,
+            'indice' => $i + 1,
+            'total' => $total,
+            'candidatos' => count($candidatos),
+            'similares_encontradas' => $totalSimilares,
+        ]);
+
+        foreach (array_keys($candidatos) as $indiceCandidato) {
+            $img2 = $listaArquivos[$indiceCandidato];
+            $hash2 = $hashes[$img2];
+            $dist = distanciaHamming($hash1, $hash2);
+
+            if ($dist <= $threshold) {
+                $grupo[] = [
+                    'arquivo' => $img2,
+                    'distancia' => $dist,
+                ];
+                $usados[$indiceCandidato] = true;
+                $totalSimilares++;
+
+                $emitir([
+                    'type' => 'duplicate',
+                    'original' => $img1,
+                    'similar' => $img2,
+                    'distancia' => $dist,
+                ]);
+            }
+        }
+
+        if (!empty($grupo)) {
+            $grupos[$img1] = $grupo;
+            $usados[$i] = true;
+        }
+
+        if ($total > 0 && (($i + 1) % 8 === 0 || $i + 1 === $total)) {
+            $progresso = 60 + (int) floor((($i + 1) / $total) * 40);
+            $emitir([
+                'type' => 'progress',
+                'percentual' => max(60, min(100, $progresso)),
+                'fase' => 'comparacao',
+                'processados' => $i + 1,
+                'total' => $total,
+            ]);
+        }
+    }
+
+    $emitir([
+        'type' => 'summary',
+        'total_lidas' => $totalEncontrado,
+        'total_hashes' => count($hashes),
+        'total_grupos' => count($grupos),
+        'total_similares' => $totalSimilares,
+    ]);
+
+    return [
+        'grupos' => $grupos,
+        'total_encontrado' => $totalEncontrado,
+        'total_similares' => $totalSimilares,
+    ];
+}
+
+define('TAMANHO_LOTE_ANALISE', 300);
+
+function responderJsonAnalise(array $payload) {
+    header('Content-Type: application/json; charset=UTF-8');
+    header('Cache-Control: no-cache, no-store, must-revalidate');
+    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+function iniciarEstadoAnaliseLote($dir, $threshold) {
+    $arquivos = listarImagensRecursivamente($dir);
+
+    return [
+        'diretorio' => $dir,
+        'threshold' => (int) $threshold,
+        'arquivos' => $arquivos,
+        'total' => count($arquivos),
+        'fase' => 'hash',
+        'offset_hash' => 0,
+        'offset_comp' => 0,
+        'hashes' => [],
+        'grupos' => [],
+        'usados' => [],
+        'indice_bandas' => [],
+        'quantidade_bandas' => calcularQuantidadeBandas($threshold, 64),
+        'total_similares' => 0,
+    ];
+}
+
+function processarProximoLoteAnalise(array &$estado) {
+    $total = (int) ($estado['total'] ?? 0);
+    $lote = TAMANHO_LOTE_ANALISE;
+
+    if ($total === 0) {
+        $estado['fase'] = 'finalizado';
+        return [
+            'ok' => true,
+            'done' => true,
+            'fase' => 'finalizado',
+            'percentual' => 100,
+            'mensagem' => 'Nenhuma imagem encontrada no diretorio informado.',
+            'total' => 0,
+            'grupos' => 0,
+            'similares' => 0,
+            'duplicatas' => [],
+        ];
+    }
+
+    if (($estado['fase'] ?? 'hash') === 'hash') {
+        $inicio = (int) ($estado['offset_hash'] ?? 0);
+        $fim = min($inicio + $lote, $total);
+        $cache = carregarCacheHashes();
+        $hashesNovos = 0;
+        $hashesCache = 0;
+
+        for ($i = $inicio; $i < $fim; $i++) {
+            $arquivo = $estado['arquivos'][$i];
+            $chave = chaveCache($arquivo);
+
+            if (isset($cache[$chave])) {
+                $estado['hashes'][$arquivo] = $cache[$chave];
+                $hashesCache++;
+                continue;
+            }
+
+            $hash = gerarDHash($arquivo);
+            if ($hash !== null) {
+                $estado['hashes'][$arquivo] = $hash;
+                $cache[$chave] = $hash;
+                $hashesNovos++;
+            }
+        }
+
+        if ($hashesNovos > 0) {
+            salvarCacheHashes($cache);
+        }
+
+        $estado['offset_hash'] = $fim;
+        $concluiuHash = $fim >= $total;
+
+        if ($concluiuHash) {
+            $estado['fase'] = 'comparacao';
+            $indiceBandas = [];
+            $quantidadeBandas = (int) ($estado['quantidade_bandas'] ?? 1);
+
+            foreach ($estado['arquivos'] as $indiceArquivo => $arquivoLista) {
+                if (!isset($estado['hashes'][$arquivoLista])) {
+                    continue;
+                }
+                $bandas = dividirHashEmBandas($estado['hashes'][$arquivoLista], $quantidadeBandas);
+                foreach ($bandas as $idxBanda => $valorBanda) {
+                    $indiceBandas[$idxBanda][$valorBanda][] = $indiceArquivo;
+                }
+            }
+
+            $estado['indice_bandas'] = $indiceBandas;
+        }
+
+        $percentual = (int) floor(($estado['offset_hash'] / $total) * 50);
+
+        return [
+            'ok' => true,
+            'done' => false,
+            'fase' => $estado['fase'],
+            'percentual' => max(1, min(50, $percentual)),
+            'mensagem' => 'Leitura de hashes em lotes de ' . $lote . ' imagens.',
+            'detalhes' => 'Lote hash: ' . $inicio . '-' . max($inicio, $fim - 1) . ' de ' . ($total - 1)
+                . ' | cache: ' . $hashesCache . ' | novos: ' . $hashesNovos,
+            'processados' => $fim,
+            'total' => $total,
+            'grupos' => count($estado['grupos']),
+            'similares' => (int) ($estado['total_similares'] ?? 0),
+            'duplicatas' => [],
+        ];
+    }
+
+    $inicioComp = (int) ($estado['offset_comp'] ?? 0);
+    $fimComp = min($inicioComp + $lote, $total);
+    $threshold = (int) ($estado['threshold'] ?? 5);
+    $quantidadeBandas = (int) ($estado['quantidade_bandas'] ?? 1);
+    $duplicatasLote = [];
+
+    for ($i = $inicioComp; $i < $fimComp; $i++) {
+        if (isset($estado['usados'][$i])) {
+            continue;
+        }
+
+        $img1 = $estado['arquivos'][$i];
+        if (!isset($estado['hashes'][$img1])) {
+            continue;
+        }
+
+        $hash1 = $estado['hashes'][$img1];
+        $candidatos = [];
+        $bandasImg1 = dividirHashEmBandas($hash1, $quantidadeBandas);
+
+        foreach ($bandasImg1 as $idxBanda => $valorBanda) {
+            if (!isset($estado['indice_bandas'][$idxBanda][$valorBanda])) {
+                continue;
+            }
+
+            foreach ($estado['indice_bandas'][$idxBanda][$valorBanda] as $indiceCandidato) {
+                if ($indiceCandidato <= $i || isset($estado['usados'][$indiceCandidato])) {
+                    continue;
+                }
+
+                $candidatos[$indiceCandidato] = true;
+            }
+        }
+
+        $grupo = [];
+        foreach (array_keys($candidatos) as $indiceCandidato) {
+            $img2 = $estado['arquivos'][$indiceCandidato];
+            if (!isset($estado['hashes'][$img2])) {
+                continue;
+            }
+
+            $dist = distanciaHamming($hash1, $estado['hashes'][$img2]);
+            if ($dist <= $threshold) {
+                $grupo[] = [
+                    'arquivo' => $img2,
+                    'distancia' => $dist,
+                ];
+                $estado['usados'][$indiceCandidato] = true;
+                $estado['total_similares'] = (int) $estado['total_similares'] + 1;
+
+                if (count($duplicatasLote) < 80) {
+                    $duplicatasLote[] = [
+                        'original' => $img1,
+                        'similar' => $img2,
+                        'distancia' => $dist,
+                    ];
+                }
+            }
+        }
+
+        if (!empty($grupo)) {
+            $estado['grupos'][$img1] = $grupo;
+            $estado['usados'][$i] = true;
+        }
+    }
+
+    $estado['offset_comp'] = $fimComp;
+    $finalizado = $fimComp >= $total;
+    if ($finalizado) {
+        $estado['fase'] = 'finalizado';
+    }
+
+    $percentual = 50 + (int) floor(($estado['offset_comp'] / $total) * 50);
+
+    return [
+        'ok' => true,
+        'done' => $finalizado,
+        'fase' => $estado['fase'],
+        'percentual' => max(50, min(100, $percentual)),
+        'mensagem' => $finalizado
+            ? 'Comparacao finalizada. Preparando atualizacao dos resultados.'
+            : 'Comparando em lotes de ' . $lote . ' imagens base.',
+        'detalhes' => 'Lote comparacao: ' . $inicioComp . '-' . max($inicioComp, $fimComp - 1) . ' de ' . ($total - 1),
+        'processados' => $fimComp,
+        'total' => $total,
+        'grupos' => count($estado['grupos']),
+        'similares' => (int) ($estado['total_similares'] ?? 0),
+        'duplicatas' => $duplicatasLote,
+        'redirect' => $finalizado ? 'index.php' : null,
+    ];
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $csrfRecebido = (string) ($_POST['csrf_token'] ?? '');
+    if (!hash_equals($csrfToken, $csrfRecebido)) {
+        $_SESSION['flash'] = 'Sessao expirada. Atualize a pagina e tente novamente.';
+        header('Location: index.php');
+        exit;
+    }
+
+    $acao = $_POST['acao'] ?? '';
+
+    if ($acao === 'analisar_lote_iniciar' || $acao === 'analisar_lote_proximo') {
+        if (function_exists('set_time_limit')) {
+            set_time_limit(0);
+        }
+
+        error_reporting(E_ALL & ~E_WARNING & ~E_NOTICE);
+
+        if ($acao === 'analisar_lote_iniciar') {
+            $dir = trim($_POST['diretorio'] ?? '');
+            $threshold = (int) ($_POST['threshold'] ?? 5);
+            $threshold = max(0, min(10, $threshold));
+
+            if ($dir === '' || !is_dir($dir)) {
+                responderJsonAnalise([
+                    'ok' => false,
+                    'done' => true,
+                    'mensagem' => 'Diretorio invalido para analise.',
+                ]);
+            }
+
+            $diretorioAtual = $dir;
+            $thresholdAtual = $threshold;
+            $_SESSION['analise_lote'] = iniciarEstadoAnaliseLote($dir, $threshold);
+        }
+
+        if (empty($_SESSION['analise_lote']) || !is_array($_SESSION['analise_lote'])) {
+            responderJsonAnalise([
+                'ok' => false,
+                'done' => true,
+                'mensagem' => 'Nao existe analise em andamento. Inicie novamente.',
+            ]);
+        }
+
+        $estado = $_SESSION['analise_lote'];
+        $resultadoLote = processarProximoLoteAnalise($estado);
+        $_SESSION['analise_lote'] = $estado;
+
+        if (!empty($resultadoLote['done'])) {
+            $_SESSION['grupos'] = $estado['grupos'] ?? [];
+            $_SESSION['diretorio_analisado'] = $estado['diretorio'] ?? '';
+            $_SESSION['threshold_analisado'] = (int) ($estado['threshold'] ?? 5);
+            $_SESSION['flash'] = 'Analise concluida em lotes de ' . TAMANHO_LOTE_ANALISE
+                . '. Grupos: ' . count($_SESSION['grupos'])
+                . '. Similares: ' . (int) ($estado['total_similares'] ?? 0) . '.';
+            unset($_SESSION['analise_lote']);
+        }
+
+        responderJsonAnalise($resultadoLote);
+    }
+
+    if ($acao === 'compactar') {
+        $dir = trim($_POST['diretorio'] ?? '');
+        $diretorioAtual = $dir;
+
+        if ($dir === '' || !is_dir($dir)) {
+            $_SESSION['flash'] = 'Diretorio invalido para compactacao.';
+            $_SESSION['diretorio_analisado'] = $diretorioAtual;
+            header('Location: index.php');
+            exit;
+        }
+
+        $arquivos = listarImagensRecursivamente($dir);
+        if (empty($arquivos)) {
+            $_SESSION['flash'] = 'Nenhuma imagem encontrada para compactar.';
+            $_SESSION['diretorio_analisado'] = $diretorioAtual;
+            header('Location: index.php');
+            exit;
+        }
+
+        if (function_exists('set_time_limit')) {
+            set_time_limit(0);
+        }
+
+        $compactadas = 0;
+        $semGanho = 0;
+        $falhas = 0;
+        $economiaTotal = 0;
+
+        foreach ($arquivos as $arquivo) {
+            $resultadoCompactacao = compactarImagem($arquivo);
+
+            if ($resultadoCompactacao['status'] === 'compactada') {
+                $compactadas++;
+                $economiaTotal += (int) $resultadoCompactacao['economia_bytes'];
+            } elseif ($resultadoCompactacao['status'] === 'sem_ganho') {
+                $semGanho++;
+            } else {
+                $falhas++;
+            }
+        }
+
+        $_SESSION['diretorio_analisado'] = $diretorioAtual;
+        $_SESSION['flash'] = 'Compactacao concluida. Compactadas: ' . $compactadas
+            . '. Sem ganho: ' . $semGanho
+            . '. Falhas: ' . $falhas
+            . '. Economia total: ' . formatarBytes($economiaTotal) . '.';
+        header('Location: index.php');
+        exit;
+    }
+
+    if ($acao === 'analisar_stream') {
+        ignore_user_abort(true);
+
+        if (function_exists('set_time_limit')) {
+            set_time_limit(0);
+        }
+
+        error_reporting(E_ALL & ~E_WARNING & ~E_NOTICE);
+
+        $dir = trim($_POST['diretorio'] ?? '');
+        $threshold = (int) ($_POST['threshold'] ?? 5);
+        $threshold = max(0, min(10, $threshold));
+
+        $diretorioAtual = $dir;
+        $thresholdAtual = $threshold;
+
+        // Fechar sessao antes de iniciar stream para nao manter lock
+        session_write_close();
+
+        // Limpar qualquer buffer ativo para nao bloquear o flush
+        while (ob_get_level() > 0) {
+            @ob_end_clean();
+        }
+
+        header('Content-Type: application/x-ndjson; charset=UTF-8');
+        header('Cache-Control: no-cache, no-store, must-revalidate');
+        header('Pragma: no-cache');
+        header('X-Accel-Buffering: no');
+        header('Connection: keep-alive');
+
+        $emitir = static function (array $payload) {
+            $linha = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($linha !== false) {
+                echo $linha . "\n";
+                @flush();
+            }
+        };
+
+        // Padding inicial para forcar envio dos headers ao cliente
+        echo str_repeat(' ', 4096) . "\n";
+        @flush();
+
+        $emitir([
+            'type' => 'status',
+            'mensagem' => 'Conexao de acompanhamento iniciada.',
+        ]);
+
+        if ($dir === '' || !is_dir($dir)) {
+            $emitir([
+                'type' => 'error',
+                'mensagem' => 'Diretorio invalido para analise.',
+            ]);
+            exit;
+        }
+
+        $resultadoAnalise = executarAnaliseDiretorio($dir, $threshold, $emitir);
+
+        // Reabrir sessao para gravar resultados apos stream concluir
+        @session_start();
+        $_SESSION['grupos'] = $resultadoAnalise['grupos'];
+        $_SESSION['diretorio_analisado'] = $diretorioAtual;
+        $_SESSION['threshold_analisado'] = $thresholdAtual;
+        $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($resultadoAnalise['grupos'])
+            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
+        session_write_close();
+
+        $emitir([
+            'type' => 'done',
+            'grupos' => count($resultadoAnalise['grupos']),
+            'similares' => (int) $resultadoAnalise['total_similares'],
+            'redirect' => 'index.php',
+        ]);
+        exit;
+    }
+
+    if ($acao === 'analisar') {
+        if (function_exists('set_time_limit')) {
+            set_time_limit(0);
+        }
+
+        ini_set('memory_limit', '512M');
+
+        $dir = trim($_POST['diretorio'] ?? '');
+        $threshold = (int) ($_POST['threshold'] ?? 5);
+        $threshold = max(0, min(10, $threshold));
+
+        $diretorioAtual = $dir;
+        $thresholdAtual = $threshold;
+
+        if ($dir === '' || !is_dir($dir)) {
+            $_SESSION['grupos'] = [];
+            $_SESSION['flash'] = 'Diretorio invalido para analise.';
+            $_SESSION['diretorio_analisado'] = $diretorioAtual;
+            $_SESSION['threshold_analisado'] = $thresholdAtual;
+            header('Location: index.php');
+            exit;
+        }
+
+        $resultadoAnalise = executarAnaliseDiretorio($dir, $threshold);
+        $grupos = $resultadoAnalise['grupos'];
+
+        $_SESSION['grupos'] = $grupos;
+        $_SESSION['diretorio_analisado'] = $diretorioAtual;
+        $_SESSION['threshold_analisado'] = $thresholdAtual;
+        $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($grupos)
+            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
+        header('Location: index.php');
+        exit;
+    }
+
+    if ($acao === 'excluir') {
+        $selecionados = $_POST['excluir'] ?? [];
+        if (!is_array($selecionados)) {
+            $selecionados = [];
+        }
+
+        $filtroDistanciaAtual = (int) ($_POST['filtro_distancia'] ?? $filtroDistanciaAtual);
+        $filtroDistanciaAtual = max(0, min(64, $filtroDistanciaAtual));
+
+        $ordenacaoAtual = (string) ($_POST['ordenacao_cards'] ?? $ordenacaoAtual);
+        if (!in_array($ordenacaoAtual, $ordenacoesPermitidas, true)) {
+            $ordenacaoAtual = 'padrao';
+        }
+
+        $permitidos = [];
+        foreach ($grupos as $original => $similares) {
+            foreach ($similares as $s) {
+                if (isset($s['arquivo'])) {
+                    $permitidos[$s['arquivo']] = true;
+                }
+            }
+        }
+
+        $apagadas = 0;
+        $falhas = 0;
+
+        foreach ($selecionados as $arquivo) {
+            if (!is_string($arquivo) || !isset($permitidos[$arquivo])) {
+                continue;
+            }
+
+                if (file_exists($arquivo) && is_file($arquivo) && is_writable($arquivo)) {
+                    if (unlink($arquivo)) {
+                    $apagadas++;
+                } else {
+                    $falhas++;
+                }
+            } else {
+                $falhas++;
+            }
+        }
+
+        $gruposAtualizados = [];
+        foreach ($grupos as $original => $similares) {
+            if (!file_exists($original)) {
+                continue;
+            }
+
+            $similaresFiltrados = [];
+            foreach ($similares as $s) {
+                if (isset($s['arquivo']) && file_exists($s['arquivo'])) {
+                    $similaresFiltrados[] = $s;
+                }
+            }
+
+            if (!empty($similaresFiltrados)) {
+                $gruposAtualizados[$original] = $similaresFiltrados;
+            }
+        }
+
+        $_SESSION['grupos'] = $gruposAtualizados;
+        $_SESSION['filtro_distancia'] = $filtroDistanciaAtual;
+        $_SESSION['ordenacao_cards'] = $ordenacaoAtual;
+        $_SESSION['flash'] = "Exclusao concluida. Apagadas: {$apagadas}. Falhas: {$falhas}.";
+        header('Location: index.php');
+        exit;
+    }
+}
+
+$grupos = $_SESSION['grupos'] ?? [];
+$flash = $_SESSION['flash'] ?? null;
+unset($_SESSION['flash']);
+
+$totalGrupos = count($grupos);
+$totalSimilares = 0;
+foreach ($grupos as $similares) {
+    $totalSimilares += count($similares);
+}
+?>
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Detector de Imagens Duplicadas</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <style>
+        :root {
+            --bg-start: #fdf7ee;
+            --bg-end: #dcecf8;
+            --card: #ffffff;
+            --ink: #1d2939;
+            --accent: #0f9d7a;
+            --accent-2: #075985;
+            --soft: #eef6ff;
+            --danger: #b42318;
+        }
+
+        body {
+            font-family: 'Manrope', sans-serif;
+            background: radial-gradient(circle at 8% 10%, #fff3da 0%, transparent 36%), radial-gradient(circle at 90% 18%, #d9f2ff 0%, transparent 30%), linear-gradient(160deg, var(--bg-start), var(--bg-end));
+            color: var(--ink);
+            min-height: 100vh;
+        }
+
+        .hero {
+            border: 0;
+            border-radius: 18px;
+            background: linear-gradient(135deg, #0f172a, #0b6e84);
+            color: #f8fafc;
+            box-shadow: 0 14px 30px rgba(3, 12, 27, 0.25);
+        }
+
+        .hero h1 {
+            font-weight: 800;
+            letter-spacing: 0.2px;
+        }
+
+        .panel {
+            border: 0;
+            border-radius: 14px;
+            background: var(--card);
+            box-shadow: 0 10px 24px rgba(10, 23, 44, 0.08);
+        }
+
+        .stats-pill {
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.17);
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 700;
+        }
+
+        .imagem-padrao {
+            width: 100%;
+            height: 150px;
+            object-fit: cover;
+            border-radius: 10px;
+            cursor: zoom-in;
+        }
+
+        .painel-duplicidades-tempo-real {
+            display: none;
+            margin-top: 12px;
+            border: 1px solid #d1e4f5;
+            border-radius: 10px;
+            background: #f7fbff;
+            max-height: 260px;
+            overflow: auto;
+        }
+
+        .painel-duplicidades-tempo-real ul {
+            margin: 0;
+            padding: 10px 14px;
+            list-style: none;
+            font-size: 13px;
+        }
+
+        .painel-duplicidades-tempo-real li {
+            padding: 6px 0;
+            border-bottom: 1px dashed #cfe1f0;
+        }
+
+        .painel-duplicidades-tempo-real li:last-child {
+            border-bottom: 0;
+        }
+
+        .detalhes-progresso {
+            margin-top: 8px;
+            font-size: 12px;
+            color: #334155;
+        }
+
+        .lightbox-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(4, 15, 29, 0.86);
+            display: none;
+            z-index: 9999;
+            padding: 20px;
+        }
+
+        .lightbox-overlay.ativo {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .lightbox-conteudo {
+            width: min(96vw, 1120px);
+            max-height: 92vh;
+            background: #08101f;
+            border-radius: 12px;
+            padding: 12px;
+            box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+        }
+
+        .lightbox-topo {
+            display: flex;
+            justify-content: flex-end;
+            margin-bottom: 8px;
+        }
+
+        .lightbox-topo button {
+            border: 0;
+            border-radius: 8px;
+            padding: 6px 10px;
+            background: #d6e7ff;
+            color: #0a213f;
+            font-weight: 700;
+        }
+
+        .lightbox-imagem {
+            width: 100%;
+            max-height: calc(92vh - 100px);
+            object-fit: contain;
+            border-radius: 8px;
+            background: #02070f;
+        }
+
+        .lightbox-legenda {
+            color: #d6e5fa;
+            margin-top: 8px;
+            font-size: 13px;
+            word-break: break-all;
+        }
+
+        .card-meta {
+            font-size: 12px;
+            line-height: 1.35;
+        }
+
+        .card-caminho {
+            word-break: break-all;
+        }
+
+        .card-destaque {
+            border: 2px solid var(--accent);
+        }
+
+        .grupo-card {
+            border: 0;
+            border-radius: 12px;
+            box-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
+        }
+
+        .grupo-header {
+            background: linear-gradient(90deg, #0f172a, #0b6e84);
+            color: #fff;
+            border-top-left-radius: 12px;
+            border-top-right-radius: 12px;
+        }
+
+        .btn-analise {
+            background: linear-gradient(90deg, var(--accent), var(--accent-2));
+            border: 0;
+            font-weight: 700;
+        }
+
+        .btn-analise:hover {
+            filter: brightness(0.95);
+        }
+
+        .progress-analise {
+            display: none;
+        }
+
+        .fade-in {
+            animation: fadeInUp 0.5s ease;
+        }
+
+        @keyframes fadeInUp {
+            from {
+                opacity: 0;
+                transform: translateY(10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+    </style>
+</head>
+<body>
+<main class="container py-4 py-md-5">
+    <header class="hero p-4 p-md-5 mb-4 fade-in">
+        <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3">
+            <div>
+                <h1 class="h3 mb-2">Detector de Imagens Semelhantes</h1>
+                <p class="mb-0">Analise, compare e exclua imagens sem sair da mesma tela.</p>
+            </div>
+            <div class="d-flex gap-2 flex-wrap">
+                <span class="stats-pill">Grupos: <?= (int) $totalGrupos ?></span>
+                <span class="stats-pill">Similares: <?= (int) $totalSimilares ?></span>
+            </div>
+        </div>
+    </header>
+
+    <?php if ($flash): ?>
+        <div class="alert alert-info panel fade-in"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
+    <?php endif; ?>
+
+    <section class="panel p-4 mb-4 fade-in" aria-labelledby="titulo-analise">
+        <h2 id="titulo-analise" class="h5 mb-3">Painel de analise</h2>
+        <form method="POST" class="row g-3 align-items-end" id="formAnalise" onsubmit="return iniciarAnaliseVisual(event);">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+
+            <div class="col-12 col-lg-8">
+                <label class="form-label fw-semibold" for="diretorio">Diretorio das imagens</label>
+                <input type="text" id="diretorio" name="diretorio" class="form-control" required placeholder="C:/imagens" value="<?= htmlspecialchars($diretorioAtual, ENT_QUOTES, 'UTF-8') ?>">
+            </div>
+
+            <div class="col-6 col-lg-2">
+                <label class="form-label fw-semibold" for="threshold">Sensibilidade</label>
+                <input type="number" id="threshold" name="threshold" class="form-control" min="0" max="10" value="<?= (int) $thresholdAtual ?>">
+            </div>
+
+            <div class="col-6 col-lg-2 d-grid">
+                <button class="btn btn-primary btn-analise" type="submit" id="btnAnalisar" name="acao" value="analisar">Analisar</button>
+            </div>
+
+            <div class="col-6 col-lg-2 d-grid">
+                <button class="btn btn-outline-secondary" type="submit" id="btnCompactar" name="acao" value="compactar" onclick="return confirm('Compactar todas as imagens do diretorio informado?');">Compactar imagens</button>
+            </div>
+
+            <div class="col-12 progress-analise" id="progressAnaliseWrap">
+                <div class="d-flex justify-content-between mb-1">
+                    <small class="fw-semibold">Processando comparacao...</small>
+                    <small id="progressAnaliseTexto">0%</small>
+                </div>
+                <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressAnaliseBarraWrap">
+                    <div class="progress-bar progress-bar-striped progress-bar-animated" id="progressAnaliseBarra" style="width: 0%"></div>
+                </div>
+                <div class="small mt-2" id="statusAnaliseTexto">Preparando...</div>
+                <div class="detalhes-progresso" id="detalhesProgressoTexto">Aguardando inicio.</div>
+            </div>
+
+            <div class="col-12 painel-duplicidades-tempo-real" id="painelDuplicidadesTempoReal" aria-live="polite">
+                <ul id="listaDuplicidadesTempoReal"></ul>
+            </div>
+        </form>
+    </section>
+
+    <?php if (empty($grupos)): ?>
+        <section class="panel p-4 text-center fade-in" aria-live="polite">
+            <p class="mb-0">Nenhum grupo de imagens semelhantes para exibir no momento.</p>
+        </section>
+    <?php else: ?>
+        <section class="fade-in" aria-labelledby="titulo-resultados">
+            <h2 id="titulo-resultados" class="h5 mb-3">Painel de resultados</h2>
+            <form method="POST" onsubmit="return confirm('Deseja realmente excluir as imagens selecionadas?');">
+            <input type="hidden" name="acao" value="excluir">
+            <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+
+            <div class="panel p-3 mb-3 d-flex flex-wrap justify-content-between gap-2 align-items-center">
+                <div class="d-flex flex-wrap gap-2 align-items-center">
+                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="marcarTodos(true)">Selecionar todas</button>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" onclick="marcarTodos(false)">Limpar selecao</button>
+
+                    <div class="d-flex align-items-center gap-1 ms-0 ms-md-2">
+                        <label for="filtroDistancia" class="small fw-semibold mb-0">Distancia max.</label>
+                        <input type="number" class="form-control form-control-sm" id="filtroDistancia" min="0" max="64" value="<?= (int) $filtroDistanciaAtual ?>" style="width: 86px;">
+                    </div>
+
+                    <div class="d-flex align-items-center gap-1">
+                        <label for="ordenacaoCards" class="small fw-semibold mb-0">Ordenar</label>
+                        <select class="form-select form-select-sm" id="ordenacaoCards" style="width: 180px;">
+                            <option value="padrao">Padrao</option>
+                            <option value="distancia_asc">Menor distancia</option>
+                            <option value="tamanho_desc">Maior tamanho</option>
+                            <option value="tamanho_asc">Menor tamanho</option>
+                            <option value="data_desc">Mais recente</option>
+                            <option value="data_asc">Mais antiga</option>
+                        </select>
+                    </div>
+                </div>
+                <button type="submit" class="btn btn-danger">Excluir selecionadas</button>
+            </div>
+
+            <input type="hidden" name="filtro_distancia" id="filtroDistanciaHidden" value="<?= (int) $filtroDistanciaAtual ?>">
+            <input type="hidden" name="ordenacao_cards" id="ordenacaoCardsHidden" value="<?= htmlspecialchars($ordenacaoAtual, ENT_QUOTES, 'UTF-8') ?>">
+
+            <?php foreach ($grupos as $original => $similares): ?>
+                <?php $infoOriginal = obterInfoImagem($original); ?>
+                <?php
+                $maxBytes = 0;
+                $maxTs = 0;
+                $mapInfoSimilares = [];
+
+                foreach ($similares as $s) {
+                    if (!isset($s['arquivo'])) {
+                        continue;
+                    }
+
+                    $caminhoSimilar = $s['arquivo'];
+                    $mapInfoSimilares[$caminhoSimilar] = obterInfoImagem($caminhoSimilar);
+
+                    $maxBytes = max($maxBytes, $mapInfoSimilares[$caminhoSimilar]['tamanho_bytes']);
+                    $maxTs = max($maxTs, $mapInfoSimilares[$caminhoSimilar]['modificado_ts']);
+                }
+                ?>
+
+                <div class="grupo-card card mb-4">
+                    <div class="grupo-header card-header d-flex justify-content-between align-items-center">
+                        <span>Grupo de imagens semelhantes</span>
+                        <small class="contador-visiveis"><?= (int) count($similares) ?> visiveis</small>
+                    </div>
+                    <div class="card-body">
+                        <div class="row g-3 similares-grid">
+                            <div class="col-12 col-sm-6 col-lg-3">
+                                <div class="card h-100">
+                                    <img src="exibir.php?img=<?= urlencode($original) ?>" class="imagem-padrao imagem-ampliavel" alt="Original" data-legenda="<?= htmlspecialchars($infoOriginal['nome'], ENT_QUOTES, 'UTF-8') ?>">
+                                    <div class="card-body p-2">
+                                        <small class="text-success">Original preservada</small><br>
+                                        <small><strong>Original</strong></small><br>
+                                        <small class="card-meta">Nome: <?= htmlspecialchars($infoOriginal['nome'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                        <small class="card-meta">MIME: <?= htmlspecialchars($infoOriginal['mime'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                        <small class="card-meta">Resolucao: <?= htmlspecialchars($infoOriginal['resolucao'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                        <small class="card-meta">Tamanho: <?= htmlspecialchars($infoOriginal['tamanho'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                        <small class="card-meta">Modificado: <?= htmlspecialchars($infoOriginal['modificado_em'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                        <small class="card-meta card-caminho">Caminho: <?= htmlspecialchars($infoOriginal['caminho'], ENT_QUOTES, 'UTF-8') ?></small>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <?php foreach ($similares as $s): ?>
+                                <?php
+                                $infoSimilar = $mapInfoSimilares[$s['arquivo']] ?? obterInfoImagem($s['arquivo']);
+                                $isMaior = $maxBytes > 0 && $infoSimilar['tamanho_bytes'] === $maxBytes;
+                                $isRecente = $maxTs > 0 && $infoSimilar['modificado_ts'] === $maxTs;
+                                $distanciaAtual = (int) $s['distancia'];
+                                ?>
+
+                                <div class="col-12 col-sm-6 col-lg-3 similar-item" data-distancia="<?= $distanciaAtual ?>" data-bytes="<?= (int) $infoSimilar['tamanho_bytes'] ?>" data-timestamp="<?= (int) $infoSimilar['modificado_ts'] ?>" data-ordem="<?= (int) $distanciaAtual ?>">
+                                    <div class="card h-100 <?= ($isMaior || $isRecente) ? 'card-destaque' : '' ?>">
+                                        <img src="exibir.php?img=<?= urlencode($s['arquivo']) ?>" class="imagem-padrao imagem-ampliavel" alt="Similar" data-legenda="<?= htmlspecialchars($infoSimilar['nome'], ENT_QUOTES, 'UTF-8') ?>">
+                                        <div class="card-body p-2">
+                                            <div class="form-check mb-1">
+                                                <input class="form-check-input seletor-exclusao" type="checkbox" name="excluir[]" value="<?= htmlspecialchars($s['arquivo'], ENT_QUOTES, 'UTF-8') ?>" id="img-<?= md5($s['arquivo']) ?>">
+                                                <label class="form-check-label" for="img-<?= md5($s['arquivo']) ?>"><small>Selecionar</small></label>
+                                            </div>
+
+                                            <?php if ($isMaior): ?>
+                                                <span class="badge bg-success">Maior arquivo</span>
+                                            <?php endif; ?>
+                                            <?php if ($isRecente): ?>
+                                                <span class="badge bg-info text-dark">Mais recente</span>
+                                            <?php endif; ?>
+
+                                            <div class="mt-1">
+                                                <small class="card-meta">Distancia: <?= $distanciaAtual ?></small><br>
+                                                <small class="card-meta">Nome: <?= htmlspecialchars($infoSimilar['nome'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                                <small class="card-meta">MIME: <?= htmlspecialchars($infoSimilar['mime'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                                <small class="card-meta">Resolucao: <?= htmlspecialchars($infoSimilar['resolucao'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                                <small class="card-meta">Tamanho: <?= htmlspecialchars($infoSimilar['tamanho'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                                <small class="card-meta">Modificado: <?= htmlspecialchars($infoSimilar['modificado_em'], ENT_QUOTES, 'UTF-8') ?></small><br>
+                                                <small class="card-meta card-caminho">Caminho: <?= htmlspecialchars($infoSimilar['caminho'], ENT_QUOTES, 'UTF-8') ?></small>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+
+            <div class="d-flex justify-content-end mb-4">
+                <button type="submit" class="btn btn-danger">Excluir selecionadas</button>
+            </div>
+            </form>
+        </section>
+    <?php endif; ?>
+</main>
+
+<div class="lightbox-overlay" id="lightboxOverlay" aria-hidden="true">
+    <div class="lightbox-conteudo" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
+        <div class="lightbox-topo">
+            <button type="button" id="btnFecharLightbox">Fechar</button>
+        </div>
+        <img src="" alt="Visualizacao ampliada" class="lightbox-imagem" id="lightboxImagem">
+        <div class="lightbox-legenda" id="lightboxLegenda"></div>
+    </div>
+</div>
+
+<script>
+function marcarTodos(marcar) {
+    var checks = document.querySelectorAll('.seletor-exclusao');
+    checks.forEach(function (c) {
+        c.checked = marcar;
+    });
+}
+
+function appendDuplicidadeTempoReal(msg) {
+    var painel = document.getElementById('painelDuplicidadesTempoReal');
+    var lista = document.getElementById('listaDuplicidadesTempoReal');
+    if (!painel || !lista) {
+        return;
+    }
+
+    painel.style.display = 'block';
+    var item = document.createElement('li');
+    item.textContent = msg;
+    lista.prepend(item);
+
+    while (lista.children.length > 140) {
+        lista.removeChild(lista.lastChild);
+    }
+}
+
+function obterNomeArquivo(caminho) {
+    if (!caminho) {
+        return '';
+    }
+
+    var normalizado = String(caminho).replace(/\\/g, '/');
+    var partes = normalizado.split('/');
+    return partes[partes.length - 1] || normalizado;
+}
+
+function enviarAnaliseModoCompatibilidade(form, status, detalhes, btn, btnCompactar) {
+    if (!form) {
+        return false;
+    }
+
+    if (status) {
+        status.textContent = 'Streaming indisponivel. Continuando em modo compatibilidade...';
+    }
+    if (detalhes) {
+        detalhes.textContent = 'A analise continua ativa sem atualizacao em tempo real.';
+    }
+
+    var campoAcao = form.querySelector('input[name="acao_fallback"]');
+    if (!campoAcao) {
+        campoAcao = document.createElement('input');
+        campoAcao.type = 'hidden';
+        campoAcao.name = 'acao_fallback';
+        form.appendChild(campoAcao);
+    }
+    campoAcao.value = 'analisar';
+
+    var campoAcaoReal = form.querySelector('input[name="acao"]');
+    if (!campoAcaoReal) {
+        campoAcaoReal = document.createElement('input');
+        campoAcaoReal.type = 'hidden';
+        campoAcaoReal.name = 'acao';
+        form.appendChild(campoAcaoReal);
+    }
+    campoAcaoReal.value = 'analisar';
+
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Analisando (compatibilidade)...';
+    }
+    if (btnCompactar) {
+        btnCompactar.disabled = true;
+    }
+
+    form.submit();
+    return true;
+}
+
+async function iniciarAnaliseVisual(evento) {
+    if (!evento || !evento.target) {
+        return true;
+    }
+
+    var submitter = evento.submitter;
+    if (!submitter || submitter.value !== 'analisar') {
+        return true;
+    }
+
+    evento.preventDefault();
+
+    var form = evento.target;
+    var wrap = document.getElementById('progressAnaliseWrap');
+    var barra = document.getElementById('progressAnaliseBarra');
+    var texto = document.getElementById('progressAnaliseTexto');
+    var status = document.getElementById('statusAnaliseTexto');
+    var detalhes = document.getElementById('detalhesProgressoTexto');
+    var btn = document.getElementById('btnAnalisar');
+    var btnCompactar = document.getElementById('btnCompactar');
+    var progressWrap = document.getElementById('progressAnaliseBarraWrap');
+    var painelDuplicidades = document.getElementById('painelDuplicidadesTempoReal');
+    var listaDuplicidades = document.getElementById('listaDuplicidadesTempoReal');
+
+    if (!wrap || !barra || !texto || !btn || !progressWrap || !form) {
+        return true;
+    }
+
+    wrap.style.display = 'block';
+    if (painelDuplicidades) {
+        painelDuplicidades.style.display = 'block';
+    }
+    if (listaDuplicidades) {
+        listaDuplicidades.innerHTML = '';
+    }
+
+    btn.disabled = true;
+    if (btnCompactar) {
+        btnCompactar.disabled = true;
+    }
+    btn.textContent = 'Analisando...';
+    barra.style.width = '2%';
+    texto.textContent = '2%';
+    progressWrap.setAttribute('aria-valuenow', '2');
+    if (status) {
+        status.textContent = 'Iniciando analise...';
+    }
+    if (detalhes) {
+        detalhes.textContent = 'Preparando leitura das imagens...';
+    }
+
+    var dadosBase = new FormData(form);
+
+    async function requisitarLote(acaoLote) {
+        var dados = new FormData();
+        dadosBase.forEach(function (valor, chave) {
+            dados.append(chave, valor);
+        });
+        dados.set('acao', acaoLote);
+
+        var resposta = await fetch('index.php', {
+            method: 'POST',
+            body: dados,
+            headers: {
+                'X-Requested-With': 'fetch'
+            }
+        });
+
+        if (!resposta.ok) {
+            throw new Error('Falha ao processar lote de analise.');
+        }
+
+        return await resposta.json();
+    }
+
+    function atualizarTelaLote(retorno) {
+        var p = Number(retorno.percentual || 0);
+        p = Math.max(0, Math.min(100, p));
+
+        barra.style.width = p + '%';
+        texto.textContent = p + '%';
+        progressWrap.setAttribute('aria-valuenow', String(p));
+
+        if (status) {
+            status.textContent = retorno.mensagem || 'Processando analise em lotes...';
+        }
+
+        if (detalhes) {
+            var processados = Number(retorno.processados || 0);
+            var total = Number(retorno.total || 0);
+            detalhes.textContent = (retorno.detalhes || 'Lote em execucao')
+                + ' | processados: ' + processados + '/' + total
+                + ' | grupos: ' + Number(retorno.grupos || 0)
+                + ' | similares: ' + Number(retorno.similares || 0);
+        }
+
+        if (Array.isArray(retorno.duplicatas)) {
+            retorno.duplicatas.forEach(function (dup) {
+                var nomeOrig = obterNomeArquivo(dup.original || '');
+                var nomeSim = obterNomeArquivo(dup.similar || '');
+                var dist = Number(dup.distancia || 0);
+                appendDuplicidadeTempoReal(nomeOrig + ' ~ ' + nomeSim + ' (distancia: ' + dist + ')');
+            });
+        }
+    }
+
+    try {
+        var retorno = await requisitarLote('analisar_lote_iniciar');
+
+        while (true) {
+            if (!retorno || retorno.ok === false) {
+                throw new Error(retorno && retorno.mensagem ? retorno.mensagem : 'Erro ao analisar imagens em lotes.');
+            }
+
+            atualizarTelaLote(retorno);
+
+            if (retorno.done) {
+                barra.style.width = '100%';
+                texto.textContent = '100%';
+                progressWrap.setAttribute('aria-valuenow', '100');
+                if (status) {
+                    status.textContent = 'Analise concluida. Atualizando painel...';
+                }
+                window.location.href = retorno.redirect || 'index.php';
+                break;
+            }
+
+            retorno = await requisitarLote('analisar_lote_proximo');
+        }
+    } catch (erro) {
+        enviarAnaliseModoCompatibilidade(form, status, detalhes, btn, btnCompactar);
+    }
+
+    return false;
+}
+
+function configurarLightbox() {
+    var overlay = document.getElementById('lightboxOverlay');
+    var img = document.getElementById('lightboxImagem');
+    var legenda = document.getElementById('lightboxLegenda');
+    var btnFechar = document.getElementById('btnFecharLightbox');
+
+    if (!overlay || !img || !legenda || !btnFechar) {
+        return;
+    }
+
+    function fecharLightbox() {
+        overlay.classList.remove('ativo');
+        overlay.setAttribute('aria-hidden', 'true');
+        img.src = '';
+        legenda.textContent = '';
+    }
+
+    btnFechar.addEventListener('click', fecharLightbox);
+
+    overlay.addEventListener('click', function (e) {
+        if (e.target === overlay) {
+            fecharLightbox();
+        }
+    });
+
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') {
+            fecharLightbox();
+        }
+    });
+
+    document.querySelectorAll('.imagem-ampliavel').forEach(function (miniatura) {
+        miniatura.addEventListener('click', function () {
+            overlay.classList.add('ativo');
+            overlay.setAttribute('aria-hidden', 'false');
+            img.src = miniatura.src;
+            legenda.textContent = miniatura.dataset.legenda || miniatura.alt || '';
+        });
+    });
+}
+
+function aplicarFiltroEOrdenacao() {
+    var inputFiltro = document.getElementById('filtroDistancia');
+    var selectOrdenacao = document.getElementById('ordenacaoCards');
+    var filtroHidden = document.getElementById('filtroDistanciaHidden');
+    var ordenacaoHidden = document.getElementById('ordenacaoCardsHidden');
+
+    if (!inputFiltro || !selectOrdenacao) {
+        return;
+    }
+
+    var limite = parseInt(inputFiltro.value, 10);
+    if (Number.isNaN(limite)) {
+        limite = 64;
+    }
+
+    limite = Math.max(0, Math.min(64, limite));
+    inputFiltro.value = limite;
+    if (filtroHidden) {
+        filtroHidden.value = String(limite);
+    }
+
+    var ordenacao = selectOrdenacao.value;
+    if (ordenacaoHidden) {
+        ordenacaoHidden.value = ordenacao;
+    }
+    var grids = document.querySelectorAll('.similares-grid');
+
+    grids.forEach(function (grid) {
+        var itens = Array.prototype.slice.call(grid.querySelectorAll('.similar-item'));
+
+        itens.forEach(function (item) {
+            var dist = Number(item.dataset.distancia || 0);
+            item.classList.toggle('d-none', dist > limite);
+        });
+
+        itens.sort(function (a, b) {
+            var aBytes = Number(a.dataset.bytes || 0);
+            var bBytes = Number(b.dataset.bytes || 0);
+            var aTs = Number(a.dataset.timestamp || 0);
+            var bTs = Number(b.dataset.timestamp || 0);
+
+            if (ordenacao === 'tamanho_desc') {
+                return bBytes - aBytes;
+            }
+            if (ordenacao === 'tamanho_asc') {
+                return aBytes - bBytes;
+            }
+            if (ordenacao === 'distancia_asc') {
+                var aDist = Number(a.dataset.distancia || 0);
+                var bDist = Number(b.dataset.distancia || 0);
+                return aDist - bDist;
+            }
+            if (ordenacao === 'data_desc') {
+                return bTs - aTs;
+            }
+            if (ordenacao === 'data_asc') {
+                return aTs - bTs;
+            }
+
+            return 0;
+        });
+
+        itens.forEach(function (item) {
+            grid.appendChild(item);
+        });
+
+        var visiveis = itens.filter(function (item) {
+            return !item.classList.contains('d-none');
+        }).length;
+
+        var cardGrupo = grid.closest('.grupo-card');
+        if (!cardGrupo) {
+            return;
+        }
+
+        var contador = cardGrupo.querySelector('.contador-visiveis');
+        if (contador) {
+            contador.textContent = visiveis + ' visiveis';
+        }
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    var inputFiltro = document.getElementById('filtroDistancia');
+    var selectOrdenacao = document.getElementById('ordenacaoCards');
+
+    if (selectOrdenacao) {
+        selectOrdenacao.value = '<?= htmlspecialchars($ordenacaoAtual, ENT_QUOTES, 'UTF-8') ?>';
+    }
+
+    if (inputFiltro) {
+        inputFiltro.addEventListener('input', aplicarFiltroEOrdenacao);
+        inputFiltro.addEventListener('change', aplicarFiltroEOrdenacao);
+    }
+
+    if (selectOrdenacao) {
+        selectOrdenacao.addEventListener('change', aplicarFiltroEOrdenacao);
+    }
+
+    aplicarFiltroEOrdenacao();
+    configurarLightbox();
+});
+</script>
+</body>
+</html>
