@@ -884,6 +884,58 @@ foreach ($grupos as $similares) {
             box-shadow: 0 10px 24px rgba(10, 23, 44, 0.08);
         }
 
+        .menu-operacoes {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 18px;
+        }
+
+        .menu-operacoes-item {
+            border: 1px solid rgba(11, 110, 132, 0.18);
+            background: rgba(255, 255, 255, 0.85);
+            color: #0f172a;
+            border-radius: 999px;
+            padding: 10px 16px;
+            font-weight: 800;
+            letter-spacing: 0.2px;
+            transition: transform 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+        }
+
+        .menu-operacoes-item:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 10px 20px rgba(7, 89, 133, 0.12);
+        }
+
+        .menu-operacoes-item.ativo {
+            background: linear-gradient(90deg, var(--accent), var(--accent-2));
+            border-color: transparent;
+            color: #fff;
+            box-shadow: 0 10px 20px rgba(7, 89, 133, 0.18);
+        }
+
+        .painel-operacao {
+            display: none;
+        }
+
+        .painel-operacao.ativo {
+            display: block;
+        }
+
+        .painel-placeholder {
+            padding: 28px;
+        }
+
+        .painel-placeholder h2 {
+            font-weight: 800;
+            margin-bottom: 8px;
+        }
+
+        .painel-placeholder p {
+            margin-bottom: 0;
+            color: #475467;
+        }
+
         .stats-pill {
             border-radius: 999px;
             background: rgba(255, 255, 255, 0.17);
@@ -1092,6 +1144,14 @@ foreach ($grupos as $similares) {
         <div class="alert alert-info panel fade-in"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
     <?php endif; ?>
 
+    <nav class="menu-operacoes fade-in" aria-label="Operacoes principais">
+        <button type="button" class="menu-operacoes-item ativo" data-operacao="comparar">Comparar</button>
+        <button type="button" class="menu-operacoes-item" data-operacao="compactar">Compactar</button>
+        <button type="button" class="menu-operacoes-item" data-operacao="config">Config</button>
+        <button type="button" class="menu-operacoes-item" data-operacao="renomear">Renomear</button>
+    </nav>
+
+    <section class="painel-operacao ativo" id="painelOperacaoComparar" data-operacao="comparar">
     <section class="panel p-4 mb-4 fade-in" aria-labelledby="titulo-analise">
         <h2 id="titulo-analise" class="h5 mb-3">Painel de analise</h2>
         <form method="POST" class="row g-3 align-items-end" id="formAnalise" onsubmit="return iniciarAnaliseVisual(event);">
@@ -1109,10 +1169,6 @@ foreach ($grupos as $similares) {
 
             <div class="col-6 col-lg-2 d-grid">
                 <button class="btn btn-primary btn-analise" type="submit" id="btnAnalisar" name="acao" value="analisar">Analisar</button>
-            </div>
-
-            <div class="col-6 col-lg-2 d-grid">
-                <button class="btn btn-outline-secondary" type="submit" id="btnCompactar" name="acao" value="compactar" onclick="return confirm('Compactar todas as imagens do diretorio informado?');">Compactar imagens</button>
             </div>
 
             <div class="col-12 progress-analise" id="progressAnaliseWrap">
@@ -1263,6 +1319,28 @@ foreach ($grupos as $similares) {
             </form>
         </section>
     <?php endif; ?>
+    </section>
+
+    <section class="painel-operacao" id="painelOperacaoCompactar" data-operacao="compactar">
+        <div class="panel painel-placeholder fade-in">
+            <h2>Compactar</h2>
+            <p>Esta opcao sera preparada em uma etapa separada. O menu ja esta reservado para concentrar a compactacao aqui depois.</p>
+        </div>
+    </section>
+
+    <section class="painel-operacao" id="painelOperacaoConfig" data-operacao="config">
+        <div class="panel painel-placeholder fade-in">
+            <h2>Config</h2>
+            <p>Area reservada para configuracoes futuras do sistema.</p>
+        </div>
+    </section>
+
+    <section class="painel-operacao" id="painelOperacaoRenomear" data-operacao="renomear">
+        <div class="panel painel-placeholder fade-in">
+            <h2>Renomear</h2>
+            <p>Area reservada para recursos futuros de renomeacao.</p>
+        </div>
+    </section>
 </main>
 
 <div class="lightbox-overlay" id="lightboxOverlay" aria-hidden="true">
@@ -1582,6 +1660,31 @@ function configurarLightbox() {
     });
 }
 
+function configurarMenuOperacoes() {
+    var botoes = document.querySelectorAll('.menu-operacoes-item');
+    var paineis = document.querySelectorAll('.painel-operacao');
+
+    if (!botoes.length || !paineis.length) {
+        return;
+    }
+
+    function ativarOperacao(operacao) {
+        botoes.forEach(function (botao) {
+            botao.classList.toggle('ativo', botao.dataset.operacao === operacao);
+        });
+
+        paineis.forEach(function (painel) {
+            painel.classList.toggle('ativo', painel.dataset.operacao === operacao);
+        });
+    }
+
+    botoes.forEach(function (botao) {
+        botao.addEventListener('click', function () {
+            ativarOperacao(botao.dataset.operacao || 'comparar');
+        });
+    });
+}
+
 function aplicarFiltroEOrdenacao() {
     var inputFiltro = document.getElementById('filtroDistancia');
     var selectOrdenacao = document.getElementById('ordenacaoCards');
@@ -1683,6 +1786,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     aplicarFiltroEOrdenacao();
     configurarLightbox();
+    configurarMenuOperacoes();
 });
 </script>
 </body>
