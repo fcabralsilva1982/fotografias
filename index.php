@@ -98,6 +98,7 @@ function executarAnaliseDiretorio($dir, $threshold, $onEvento = null) {
     $listaArquivos = array_keys($hashes);
     $total = count($listaArquivos);
     $usados = [];
+    $cacheMetricasOriginal = [];
     $indiceBandas = [];
     $totalSimilares = 0;
 
@@ -172,7 +173,15 @@ function executarAnaliseDiretorio($dir, $threshold, $onEvento = null) {
         }
 
         if (!empty($grupo)) {
-            $grupos[$img1] = $grupo;
+            $participantes = [['arquivo' => $img1, 'distancia' => 0]];
+            foreach ($grupo as $itemGrupo) {
+                $participantes[] = $itemGrupo;
+            }
+
+            [$originalPreferencial, $grupoNormalizado] = selecionarOriginalPreferencial($participantes, $hashes, $cacheMetricasOriginal);
+            if ($originalPreferencial !== null && !empty($grupoNormalizado)) {
+                $grupos[$originalPreferencial] = $grupoNormalizado;
+            }
             $usados[$i] = true;
         }
 
@@ -204,6 +213,95 @@ function executarAnaliseDiretorio($dir, $threshold, $onEvento = null) {
 }
 
 define('TAMANHO_LOTE_ANALISE', 300);
+
+function obterMetricasPrioridadeOriginal($caminho, array &$cacheMetricas) {
+    if (isset($cacheMetricas[$caminho])) {
+        return $cacheMetricas[$caminho];
+    }
+
+    $pixels = 0;
+    $dimensoes = @getimagesize($caminho);
+    if ($dimensoes && isset($dimensoes[0], $dimensoes[1])) {
+        $pixels = (int) $dimensoes[0] * (int) $dimensoes[1];
+    }
+
+    $mtime = @filemtime($caminho);
+    $mtime = $mtime !== false ? (int) $mtime : PHP_INT_MAX;
+
+    $bytes = @filesize($caminho);
+    $bytes = $bytes !== false ? (int) $bytes : 0;
+
+    $cacheMetricas[$caminho] = [
+        'pixels' => $pixels,
+        'mtime' => $mtime,
+        'bytes' => $bytes,
+    ];
+
+    return $cacheMetricas[$caminho];
+}
+
+function selecionarOriginalPreferencial(array $participantes, array $hashes, array &$cacheMetricas) {
+    $distanciasBase = [];
+    foreach ($participantes as $item) {
+        if (!isset($item['arquivo']) || !is_string($item['arquivo'])) {
+            continue;
+        }
+
+        $arquivo = $item['arquivo'];
+        $dist = isset($item['distancia']) ? (int) $item['distancia'] : 0;
+
+        if (!isset($distanciasBase[$arquivo]) || $dist < $distanciasBase[$arquivo]) {
+            $distanciasBase[$arquivo] = $dist;
+        }
+    }
+
+    $arquivos = array_keys($distanciasBase);
+    if (empty($arquivos)) {
+        return [null, []];
+    }
+
+    usort($arquivos, function ($a, $b) use (&$cacheMetricas) {
+        $ma = obterMetricasPrioridadeOriginal($a, $cacheMetricas);
+        $mb = obterMetricasPrioridadeOriginal($b, $cacheMetricas);
+
+        if ($ma['pixels'] !== $mb['pixels']) {
+            return $mb['pixels'] <=> $ma['pixels'];
+        }
+
+        if ($ma['mtime'] !== $mb['mtime']) {
+            return $ma['mtime'] <=> $mb['mtime'];
+        }
+
+        if ($ma['bytes'] !== $mb['bytes']) {
+            return $mb['bytes'] <=> $ma['bytes'];
+        }
+
+        return strcmp($a, $b);
+    });
+
+    $novoOriginal = $arquivos[0];
+    $similares = [];
+
+    foreach ($arquivos as $arquivo) {
+        if ($arquivo === $novoOriginal) {
+            continue;
+        }
+
+        $distancia = 0;
+        if (isset($hashes[$novoOriginal], $hashes[$arquivo])) {
+            $distancia = distanciaHamming($hashes[$novoOriginal], $hashes[$arquivo]);
+        } elseif (isset($distanciasBase[$arquivo])) {
+            $distancia = (int) $distanciasBase[$arquivo];
+        }
+
+        $similares[] = [
+            'arquivo' => $arquivo,
+            'distancia' => $distancia,
+        ];
+    }
+
+    return [$novoOriginal, $similares];
+}
 
 function responderJsonAnalise(array $payload) {
     header('Content-Type: application/json; charset=UTF-8');
@@ -323,6 +421,7 @@ function processarProximoLoteAnalise(array &$estado) {
     $fimComp = min($inicioComp + $lote, $total);
     $threshold = (int) ($estado['threshold'] ?? 5);
     $quantidadeBandas = (int) ($estado['quantidade_bandas'] ?? 1);
+    $cacheMetricasOriginal = [];
     $duplicatasLote = [];
 
     for ($i = $inicioComp; $i < $fimComp; $i++) {
@@ -380,7 +479,15 @@ function processarProximoLoteAnalise(array &$estado) {
         }
 
         if (!empty($grupo)) {
-            $estado['grupos'][$img1] = $grupo;
+            $participantes = [['arquivo' => $img1, 'distancia' => 0]];
+            foreach ($grupo as $itemGrupo) {
+                $participantes[] = $itemGrupo;
+            }
+
+            [$originalPreferencial, $grupoNormalizado] = selecionarOriginalPreferencial($participantes, $estado['hashes'], $cacheMetricasOriginal);
+            if ($originalPreferencial !== null && !empty($grupoNormalizado)) {
+                $estado['grupos'][$originalPreferencial] = $grupoNormalizado;
+            }
             $estado['usados'][$i] = true;
         }
     }
