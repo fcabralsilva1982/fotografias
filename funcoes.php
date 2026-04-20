@@ -81,6 +81,16 @@ function carregarImagemParaGD($caminho) {
         return $img ?: null;
     }
 
+    if ($mime === 'image/gif' && function_exists('imagecreatefromgif')) {
+        $img = @imagecreatefromgif($caminho);
+        return $img ?: null;
+    }
+
+    if (($mime === 'image/bmp' || $mime === 'image/x-ms-bmp' || $mime === 'image/x-windows-bmp') && function_exists('imagecreatefrombmp')) {
+        $img = @imagecreatefrombmp($caminho);
+        return $img ?: null;
+    }
+
     if ($mime === 'image/webp' && function_exists('imagecreatefromwebp')) {
         $img = @imagecreatefromwebp($caminho);
         return $img ?: null;
@@ -125,7 +135,7 @@ function gerarDHash($caminho) {
     return $hash;
 }
 
-function listarImagensRecursivamente($diretorio, $extensoesPermitidas = ['jpg', 'jpeg', 'png', 'webp']) {
+function listarImagensRecursivamente($diretorio, $extensoesPermitidas = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp']) {
     if (!is_dir($diretorio)) {
         return [];
     }
@@ -299,6 +309,10 @@ function compactarImagem($caminho, $qualidadeJpeg = 92, $qualidadeWebp = 90, $ni
         imagealphablending($img, false);
         imagesavealpha($img, true);
         $salvou = imagepng($img, $tmp, max(0, min(9, (int) $nivelPng)), PNG_ALL_FILTERS);
+    } elseif ($mime === 'image/gif' && function_exists('imagegif')) {
+        $salvou = imagegif($img, $tmp);
+    } elseif (($mime === 'image/bmp' || $mime === 'image/x-ms-bmp' || $mime === 'image/x-windows-bmp') && function_exists('imagebmp')) {
+        $salvou = imagebmp($img, $tmp);
     } elseif ($mime === 'image/webp' && function_exists('imagewebp')) {
         $salvou = imagewebp($img, $tmp, max(1, min(100, (int) $qualidadeWebp)));
     }
