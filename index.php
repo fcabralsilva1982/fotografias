@@ -1609,7 +1609,7 @@ foreach ($grupos as $similares) {
     </header>
 
     <?php if ($flash): ?>
-        <div class="alert alert-info panel fade-in"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
+        <div class="alert alert-info panel fade-in <?= $abaAtiva !== 'comparar' && $abaAtiva !== 'compactar' ? 'd-none' : '' ?>" id="flashMensagem" data-flash-aba="<?= htmlspecialchars($abaAtiva, ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
     <?php endif; ?>
 
     <nav class="menu-operacoes fade-in" aria-label="Operacoes principais" data-aba-inicial="<?= htmlspecialchars($abaAtiva, ENT_QUOTES, 'UTF-8') ?>">
@@ -2321,6 +2321,7 @@ function configurarMenuOperacoes() {
     var menu = document.querySelector('.menu-operacoes');
     var botoes = document.querySelectorAll('.menu-operacoes-item');
     var paineis = document.querySelectorAll('.painel-operacao');
+    var flashMensagem = document.getElementById('flashMensagem');
 
     if (!botoes.length || !paineis.length) {
         return;
@@ -2334,6 +2335,10 @@ function configurarMenuOperacoes() {
         paineis.forEach(function (painel) {
             painel.classList.toggle('ativo', painel.dataset.operacao === operacao);
         });
+
+        if (flashMensagem) {
+            flashMensagem.classList.toggle('d-none', flashMensagem.dataset.flashAba !== operacao);
+        }
     }
 
     botoes.forEach(function (botao) {
