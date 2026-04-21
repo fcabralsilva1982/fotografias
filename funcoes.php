@@ -274,15 +274,119 @@ function obterInfoImagem($caminho) {
     return $info;
 }
 
-function compactarImagem($caminho, $qualidadeJpeg = 92, $qualidadeWebp = 90, $nivelPng = 9) {
+function normalizarNivelCompactacao($nivel) {
+    $nivel = strtolower(trim((string) $nivel));
+    $permitidos = ['leve', 'medio', 'alto'];
+
+    return in_array($nivel, $permitidos, true) ? $nivel : 'medio';
+}
+
+function obterConfiguracaoCompactacao($nivel) {
+    $nivel = normalizarNivelCompactacao($nivel);
+
+    if ($nivel === 'leve') {
+        return [
+            'nivel' => 'leve',
+            'qualidade_jpeg' => 96,
+            'qualidade_webp' => 95,
+            'nivel_png' => 4,
+        ];
+    }
+
+    if ($nivel === 'alto') {
+        return [
+            'nivel' => 'alto',
+            'qualidade_jpeg' => 80,
+            'qualidade_webp' => 78,
+            'nivel_png' => 9,
+        ];
+    }
+
+    return [
+        'nivel' => 'medio',
+        'qualidade_jpeg' => 90,
+        'qualidade_webp' => 88,
+        'nivel_png' => 7,
+    ];
+}
+
+function nomeArquivoContemData($nome) {
+    $nome = (string) $nome;
+
+    $padroes = [
+        '/\b\d{4}[-_]?\d{2}[-_]?\d{2}\b/',
+        '/\b\d{2}[-_]\d{2}[-_]\d{4}\b/',
+        '/\b\d{8}\b/',
+    ];
+
+    foreach ($padroes as $padrao) {
+        if (preg_match($padrao, $nome) === 1) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function obterDataArquivoParaNome($caminho) {
+    $timestamps = [];
+
+    $tsCriacao = @filectime($caminho);
+    if ($tsCriacao !== false && $tsCriacao > 0) {
+        $timestamps[] = (int) $tsCriacao;
+    }
+
+    $tsModificacao = @filemtime($caminho);
+    if ($tsModificacao !== false && $tsModificacao > 0) {
+        $timestamps[] = (int) $tsModificacao;
+    }
+
+    if (!empty($timestamps)) {
+        return date('d-m-Y', min($timestamps));
+    }
+
+    return date('d-m-Y');
+}
+
+function obterCaminhoImagemCompactada($caminho) {
+    $diretorio = dirname($caminho);
+    $nome = pathinfo($caminho, PATHINFO_FILENAME);
+    $extensao = pathinfo($caminho, PATHINFO_EXTENSION);
+
+    if (str_ends_with(strtolower($nome), '_compress')) {
+        return $diretorio . DIRECTORY_SEPARATOR . $nome . ($extensao !== '' ? '.' . $extensao : '');
+    }
+
+    if (!nomeArquivoContemData($nome)) {
+        $nome .= '_' . obterDataArquivoParaNome($caminho);
+    }
+
+    $nome .= '_compress';
+
+    return $diretorio . DIRECTORY_SEPARATOR . $nome . ($extensao !== '' ? '.' . $extensao : '');
+}
+
+function compactarImagem($caminho, $nivel = 'medio') {
     $resultado = [
         'status' => 'falha',
         'economia_bytes' => 0,
+        'destino' => '',
+        'nivel' => normalizarNivelCompactacao($nivel),
     ];
 
-    if (!is_string($caminho) || $caminho === '' || !file_exists($caminho) || !is_file($caminho) || !is_writable($caminho)) {
+    if (!is_string($caminho) || $caminho === '' || !file_exists($caminho) || !is_file($caminho) || !is_readable($caminho)) {
         return $resultado;
     }
+
+    $destino = obterCaminhoImagemCompactada($caminho);
+    $resultado['destino'] = $destino;
+
+    $diretorioDestino = dirname($destino);
+    if (!is_dir($diretorioDestino) || !is_writable($diretorioDestino)) {
+        return $resultado;
+    }
+
+    $config = obterConfiguracaoCompactacao($nivel);
 
     $info = getimagesize($caminho);
     if (!$info || !isset($info['mime'])) {
@@ -300,21 +404,21 @@ function compactarImagem($caminho, $qualidadeJpeg = 92, $qualidadeWebp = 90, $ni
         return $resultado;
     }
 
-    $tmp = $caminho . '.tmp_compact';
+    $tmp = $destino . '.tmp_compact';
     $salvou = false;
 
     if ($mime === 'image/jpeg' || $mime === 'image/jpg') {
-        $salvou = imagejpeg($img, $tmp, max(1, min(100, (int) $qualidadeJpeg)));
+        $salvou = imagejpeg($img, $tmp, max(1, min(100, (int) $config['qualidade_jpeg'])));
     } elseif ($mime === 'image/png') {
         imagealphablending($img, false);
         imagesavealpha($img, true);
-        $salvou = imagepng($img, $tmp, max(0, min(9, (int) $nivelPng)), PNG_ALL_FILTERS);
+        $salvou = imagepng($img, $tmp, max(0, min(9, (int) $config['nivel_png'])), PNG_ALL_FILTERS);
     } elseif ($mime === 'image/gif' && function_exists('imagegif')) {
         $salvou = imagegif($img, $tmp);
     } elseif (($mime === 'image/bmp' || $mime === 'image/x-ms-bmp' || $mime === 'image/x-windows-bmp') && function_exists('imagebmp')) {
         $salvou = imagebmp($img, $tmp);
     } elseif ($mime === 'image/webp' && function_exists('imagewebp')) {
-        $salvou = imagewebp($img, $tmp, max(1, min(100, (int) $qualidadeWebp)));
+        $salvou = imagewebp($img, $tmp, max(1, min(100, (int) $config['qualidade_webp'])));
     }
 
     imagedestroy($img);
@@ -332,19 +436,23 @@ function compactarImagem($caminho, $qualidadeJpeg = 92, $qualidadeWebp = 90, $ni
         return $resultado;
     }
 
-    if ($tamanhoDepois >= $tamanhoAntes) {
-        unlink($tmp);
-        $resultado['status'] = 'sem_ganho';
-        return $resultado;
-    }
-
-    if (!rename($tmp, $caminho)) {
+    if (file_exists($destino) && !unlink($destino)) {
         unlink($tmp);
         return $resultado;
     }
 
-    $resultado['status'] = 'compactada';
-    $resultado['economia_bytes'] = (int) ($tamanhoAntes - $tamanhoDepois);
+    if (!rename($tmp, $destino)) {
+        unlink($tmp);
+        return $resultado;
+    }
+
+    if ($tamanhoDepois < $tamanhoAntes) {
+        $resultado['status'] = 'compactada';
+        $resultado['economia_bytes'] = (int) ($tamanhoAntes - $tamanhoDepois);
+        return $resultado;
+    }
+
+    $resultado['status'] = 'sem_ganho';
 
     return $resultado;
 }

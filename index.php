@@ -11,6 +11,12 @@ $csrfToken = $_SESSION['csrf_token'];
 $grupos = $_SESSION['grupos'] ?? [];
 $diretorioAtual = $_SESSION['diretorio_analisado'] ?? '';
 $thresholdAtual = $_SESSION['threshold_analisado'] ?? 5;
+$abaAtiva = $_SESSION['aba_ativa'] ?? 'comparar';
+$niveisCompactacaoPermitidos = ['leve', 'medio', 'alto'];
+$nivelCompactacaoAtual = $_SESSION['compactacao_nivel'] ?? 'medio';
+if (!in_array($nivelCompactacaoAtual, $niveisCompactacaoPermitidos, true)) {
+    $nivelCompactacaoAtual = 'medio';
+}
 
 $filtroDistanciaAtual = isset($_SESSION['filtro_distancia']) ? (int) $_SESSION['filtro_distancia'] : (int) $thresholdAtual;
 $filtroDistanciaAtual = max(0, min(64, $filtroDistanciaAtual));
@@ -213,6 +219,7 @@ function executarAnaliseDiretorio($dir, $threshold, $onEvento = null) {
 }
 
 define('TAMANHO_LOTE_ANALISE', 300);
+define('TAMANHO_LOTE_COMPACTACAO', 30);
 
 function obterMetricasPrioridadeOriginal($caminho, array &$cacheMetricas) {
     if (isset($cacheMetricas[$caminho])) {
@@ -308,6 +315,118 @@ function responderJsonAnalise(array $payload) {
     header('Cache-Control: no-cache, no-store, must-revalidate');
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
+}
+
+function normalizarDiretorioNavegacao($diretorio) {
+    $diretorio = trim((string) $diretorio);
+    if ($diretorio === '') {
+        return '';
+    }
+
+    $diretorio = str_replace('/', DIRECTORY_SEPARATOR, $diretorio);
+    $diretorio = preg_replace('#' . preg_quote(DIRECTORY_SEPARATOR, '#') . '+#', DIRECTORY_SEPARATOR, $diretorio);
+
+    if (preg_match('/^[A-Za-z]:$/', $diretorio)) {
+        $diretorio .= DIRECTORY_SEPARATOR;
+    }
+
+    return $diretorio;
+}
+
+function listarRaizesDisponiveis() {
+    $raizes = [];
+
+    if (DIRECTORY_SEPARATOR === '\\') {
+        foreach (range('A', 'Z') as $letra) {
+            $raiz = $letra . ':\\';
+            if (is_dir($raiz)) {
+                $raizes[] = $raiz;
+            }
+        }
+    } else {
+        $raizes[] = DIRECTORY_SEPARATOR;
+    }
+
+    return $raizes;
+}
+
+function obterDiretorioPaiNavegacao($diretorio) {
+    $diretorio = normalizarDiretorioNavegacao($diretorio);
+    if ($diretorio === '') {
+        return '';
+    }
+
+    $raizes = listarRaizesDisponiveis();
+    if (in_array($diretorio, $raizes, true)) {
+        return '';
+    }
+
+    $pai = dirname(rtrim($diretorio, '\\/'));
+    if ($pai === '.' || $pai === $diretorio) {
+        return '';
+    }
+
+    if (preg_match('/^[A-Za-z]:$/', $pai)) {
+        $pai .= DIRECTORY_SEPARATOR;
+    }
+
+    return $pai;
+}
+
+function listarDiretoriosNavegacao($diretorio) {
+    $diretorio = normalizarDiretorioNavegacao($diretorio);
+    if ($diretorio === '') {
+        $itens = [];
+        foreach (listarRaizesDisponiveis() as $raiz) {
+            $itens[] = [
+                'nome' => $raiz,
+                'caminho' => $raiz,
+            ];
+        }
+
+        return [
+            'atual' => '',
+            'pai' => '',
+            'itens' => $itens,
+        ];
+    }
+
+    if (!is_dir($diretorio) || !is_readable($diretorio)) {
+        return null;
+    }
+
+    $itens = [];
+    try {
+        $iterador = new DirectoryIterator($diretorio);
+    } catch (UnexpectedValueException $e) {
+        return null;
+    }
+
+    foreach ($iterador as $item) {
+        if (!$item->isDir() || $item->isDot()) {
+            continue;
+        }
+
+        $caminho = $item->getPathname();
+        if (!is_readable($caminho)) {
+            continue;
+        }
+
+        $itens[] = [
+            'nome' => $item->getFilename(),
+            'caminho' => $caminho,
+        ];
+    }
+
+    usort($itens, function ($a, $b) {
+        return strnatcasecmp($a['nome'], $b['nome']);
+    });
+
+    return [
+        'atual' => $diretorio,
+        'pai' => obterDiretorioPaiNavegacao($diretorio),
+        'itens' => $itens,
+    ];
 }
 
 function iniciarEstadoAnaliseLote($dir, $threshold) {
@@ -518,6 +637,100 @@ function processarProximoLoteAnalise(array &$estado) {
     ];
 }
 
+function iniciarEstadoCompactacaoLote($dir, $nivelCompactacao) {
+    $arquivos = listarImagensRecursivamente($dir);
+
+    return [
+        'diretorio' => $dir,
+        'nivel' => $nivelCompactacao,
+        'arquivos' => $arquivos,
+        'total' => count($arquivos),
+        'offset' => 0,
+        'compactadas' => 0,
+        'sem_ganho' => 0,
+        'falhas' => 0,
+        'economia_total' => 0,
+    ];
+}
+
+function processarProximoLoteCompactacao(array &$estado) {
+    $total = (int) ($estado['total'] ?? 0);
+    $lote = TAMANHO_LOTE_COMPACTACAO;
+    $inicio = (int) ($estado['offset'] ?? 0);
+    $tempoInicio = microtime(true);
+    $tempoMaximoLote = 0.35;
+    $minimoPorLote = 5;
+
+    if ($total === 0) {
+        return [
+            'ok' => true,
+            'done' => true,
+            'percentual' => 100,
+            'mensagem' => 'Nenhuma imagem encontrada para compactar.',
+            'detalhes' => 'Verifique o diretorio informado.',
+            'processados' => 0,
+            'total' => 0,
+            'compactadas' => 0,
+            'sem_ganho' => 0,
+            'falhas' => 0,
+            'economia_total' => 0,
+        ];
+    }
+
+    $fim = $inicio;
+    $ultimoArquivo = '';
+
+    for ($i = $inicio; $i < $total; $i++) {
+        $arquivo = $estado['arquivos'][$i];
+        $ultimoArquivo = $arquivo;
+        $resultadoCompactacao = compactarImagem($arquivo, $estado['nivel'] ?? 'medio');
+
+        if (($resultadoCompactacao['status'] ?? '') === 'compactada') {
+            $estado['compactadas'] = (int) $estado['compactadas'] + 1;
+            $estado['economia_total'] = (int) $estado['economia_total'] + (int) ($resultadoCompactacao['economia_bytes'] ?? 0);
+        } elseif (($resultadoCompactacao['status'] ?? '') === 'sem_ganho') {
+            $estado['sem_ganho'] = (int) $estado['sem_ganho'] + 1;
+        } else {
+            $estado['falhas'] = (int) $estado['falhas'] + 1;
+        }
+
+        $fim = $i + 1;
+        $processadosNoLote = $fim - $inicio;
+        $tempoDecorrido = microtime(true) - $tempoInicio;
+
+        if ($processadosNoLote >= $lote) {
+            break;
+        }
+
+        if ($processadosNoLote >= $minimoPorLote && $tempoDecorrido >= $tempoMaximoLote) {
+            break;
+        }
+    }
+
+    $estado['offset'] = $fim;
+    $finalizado = $fim >= $total;
+    $percentual = (int) floor(($fim / $total) * 100);
+
+    return [
+        'ok' => true,
+        'done' => $finalizado,
+        'percentual' => max(1, min(100, $percentual)),
+        'mensagem' => $finalizado
+            ? 'Compactacao concluida. Preparando atualizacao da tela...'
+            : 'Compactando imagens em lotes de ' . $lote . ' arquivos.',
+        'detalhes' => 'Lote: ' . $inicio . '-' . max($inicio, $fim - 1) . ' de ' . ($total - 1)
+            . ($ultimoArquivo !== '' ? ' | arquivo: ' . basename($ultimoArquivo) : ''),
+        'processados' => $fim,
+        'total' => $total,
+        'compactadas' => (int) ($estado['compactadas'] ?? 0),
+        'sem_ganho' => (int) ($estado['sem_ganho'] ?? 0),
+        'falhas' => (int) ($estado['falhas'] ?? 0),
+        'economia_total' => (int) ($estado['economia_total'] ?? 0),
+        'economia_total_formatada' => formatarBytes((int) ($estado['economia_total'] ?? 0)),
+        'redirect' => $finalizado ? 'index.php' : null,
+    ];
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrfRecebido = (string) ($_POST['csrf_token'] ?? '');
     if (!hash_equals($csrfToken, $csrfRecebido)) {
@@ -527,6 +740,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     $acao = $_POST['acao'] ?? '';
+
+    if ($acao === 'listar_diretorios') {
+        $diretorioNavegacao = normalizarDiretorioNavegacao($_POST['diretorio_navegacao'] ?? '');
+        $dadosDiretorios = listarDiretoriosNavegacao($diretorioNavegacao);
+
+        if ($dadosDiretorios === null) {
+            responderJsonAnalise([
+                'ok' => false,
+                'mensagem' => 'Diretorio invalido ou sem permissao de leitura.',
+            ]);
+        }
+
+        responderJsonAnalise([
+            'ok' => true,
+            'atual' => $dadosDiretorios['atual'],
+            'pai' => $dadosDiretorios['pai'],
+            'itens' => $dadosDiretorios['itens'],
+        ]);
+    }
 
     if ($acao === 'analisar_lote_iniciar' || $acao === 'analisar_lote_proximo') {
         if (function_exists('set_time_limit')) {
@@ -550,6 +782,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $diretorioAtual = $dir;
             $thresholdAtual = $threshold;
+            $_SESSION['aba_ativa'] = 'comparar';
             $_SESSION['preview_lote_permitidos'] = [];
             $_SESSION['analise_lote'] = iniciarEstadoAnaliseLote($dir, $threshold);
         }
@@ -585,6 +818,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['grupos'] = $estado['grupos'] ?? [];
             $_SESSION['diretorio_analisado'] = $estado['diretorio'] ?? '';
             $_SESSION['threshold_analisado'] = (int) ($estado['threshold'] ?? 5);
+            $_SESSION['aba_ativa'] = 'comparar';
             $_SESSION['flash'] = 'Analise concluida em lotes de ' . TAMANHO_LOTE_ANALISE
                 . '. Grupos: ' . count($_SESSION['grupos'])
                 . '. Similares: ' . (int) ($estado['total_similares'] ?? 0) . '.';
@@ -595,13 +829,77 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         responderJsonAnalise($resultadoLote);
     }
 
+    if ($acao === 'compactar_lote_iniciar' || $acao === 'compactar_lote_proximo') {
+        if (function_exists('set_time_limit')) {
+            set_time_limit(0);
+        }
+
+        $abaAtiva = 'compactar';
+        $_SESSION['aba_ativa'] = $abaAtiva;
+
+        if ($acao === 'compactar_lote_iniciar') {
+            $dir = trim($_POST['diretorio'] ?? '');
+            $nivelCompactacao = (string) ($_POST['nivel_compactacao'] ?? 'medio');
+            if (!in_array($nivelCompactacao, $niveisCompactacaoPermitidos, true)) {
+                $nivelCompactacao = 'medio';
+            }
+
+            if ($dir === '' || !is_dir($dir)) {
+                responderJsonAnalise([
+                    'ok' => false,
+                    'done' => true,
+                    'mensagem' => 'Diretorio invalido para compactacao.',
+                ]);
+            }
+
+            $_SESSION['compactacao_lote'] = iniciarEstadoCompactacaoLote($dir, $nivelCompactacao);
+            $_SESSION['diretorio_analisado'] = $dir;
+            $_SESSION['compactacao_nivel'] = $nivelCompactacao;
+        }
+
+        if (empty($_SESSION['compactacao_lote']) || !is_array($_SESSION['compactacao_lote'])) {
+            responderJsonAnalise([
+                'ok' => false,
+                'done' => true,
+                'mensagem' => 'Nao existe compactacao em andamento. Inicie novamente.',
+            ]);
+        }
+
+        $estadoCompactacao = $_SESSION['compactacao_lote'];
+        $resultadoCompactacaoLote = processarProximoLoteCompactacao($estadoCompactacao);
+        $_SESSION['compactacao_lote'] = $estadoCompactacao;
+
+        if (!empty($resultadoCompactacaoLote['done'])) {
+            $_SESSION['diretorio_analisado'] = $estadoCompactacao['diretorio'] ?? '';
+            $_SESSION['compactacao_nivel'] = $estadoCompactacao['nivel'] ?? 'medio';
+            $_SESSION['flash'] = 'Compactacao concluida. Compactadas: ' . (int) ($estadoCompactacao['compactadas'] ?? 0)
+                . '. Geradas sem ganho: ' . (int) ($estadoCompactacao['sem_ganho'] ?? 0)
+                . '. Falhas: ' . (int) ($estadoCompactacao['falhas'] ?? 0)
+                . '. Economia total: ' . formatarBytes((int) ($estadoCompactacao['economia_total'] ?? 0))
+                . '. Nivel: ' . ucfirst((string) ($estadoCompactacao['nivel'] ?? 'medio'))
+                . '. Arquivos _compress sao salvos na mesma pasta da imagem original.';
+            unset($_SESSION['compactacao_lote']);
+        }
+
+        responderJsonAnalise($resultadoCompactacaoLote);
+    }
+
     if ($acao === 'compactar') {
         $dir = trim($_POST['diretorio'] ?? '');
+        $nivelCompactacao = (string) ($_POST['nivel_compactacao'] ?? 'medio');
+        if (!in_array($nivelCompactacao, $niveisCompactacaoPermitidos, true)) {
+            $nivelCompactacao = 'medio';
+        }
+
         $diretorioAtual = $dir;
+        $abaAtiva = 'compactar';
+        $nivelCompactacaoAtual = $nivelCompactacao;
 
         if ($dir === '' || !is_dir($dir)) {
             $_SESSION['flash'] = 'Diretorio invalido para compactacao.';
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
+            $_SESSION['aba_ativa'] = $abaAtiva;
+            $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
             header('Location: index.php');
             exit;
         }
@@ -610,6 +908,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (empty($arquivos)) {
             $_SESSION['flash'] = 'Nenhuma imagem encontrada para compactar.';
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
+            $_SESSION['aba_ativa'] = $abaAtiva;
+            $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
             header('Location: index.php');
             exit;
         }
@@ -624,7 +924,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $economiaTotal = 0;
 
         foreach ($arquivos as $arquivo) {
-            $resultadoCompactacao = compactarImagem($arquivo);
+            $resultadoCompactacao = compactarImagem($arquivo, $nivelCompactacaoAtual);
 
             if ($resultadoCompactacao['status'] === 'compactada') {
                 $compactadas++;
@@ -637,10 +937,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
+        $_SESSION['aba_ativa'] = $abaAtiva;
+        $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
         $_SESSION['flash'] = 'Compactacao concluida. Compactadas: ' . $compactadas
-            . '. Sem ganho: ' . $semGanho
+            . '. Geradas sem ganho: ' . $semGanho
             . '. Falhas: ' . $falhas
-            . '. Economia total: ' . formatarBytes($economiaTotal) . '.';
+            . '. Economia total: ' . formatarBytes($economiaTotal)
+            . '. Nivel: ' . ucfirst($nivelCompactacaoAtual)
+            . '. Arquivos _compress sao salvos na mesma pasta da imagem original.';
         header('Location: index.php');
         exit;
     }
@@ -707,6 +1011,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['grupos'] = $resultadoAnalise['grupos'];
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
         $_SESSION['threshold_analisado'] = $thresholdAtual;
+        $_SESSION['aba_ativa'] = 'comparar';
         $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($resultadoAnalise['grupos'])
             . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
         session_write_close();
@@ -749,6 +1054,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['grupos'] = $grupos;
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
         $_SESSION['threshold_analisado'] = $thresholdAtual;
+        $_SESSION['aba_ativa'] = 'comparar';
         $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($grupos)
             . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
         header('Location: index.php');
@@ -818,6 +1124,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['grupos'] = $gruposAtualizados;
         $_SESSION['filtro_distancia'] = $filtroDistanciaAtual;
         $_SESSION['ordenacao_cards'] = $ordenacaoAtual;
+        $_SESSION['aba_ativa'] = 'comparar';
         $_SESSION['flash'] = "Exclusao concluida. Apagadas: {$apagadas}. Falhas: {$falhas}.";
         header('Location: index.php');
         exit;
@@ -934,6 +1241,167 @@ foreach ($grupos as $similares) {
         .painel-placeholder p {
             margin-bottom: 0;
             color: #475467;
+        }
+
+        .seletor-pasta-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(7, 18, 34, 0.58);
+            backdrop-filter: blur(6px);
+            display: none;
+            z-index: 10010;
+            padding: 24px;
+        }
+
+        .seletor-pasta-overlay.ativo {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .seletor-pasta-modal {
+            width: min(920px, 96vw);
+            max-height: 88vh;
+            display: flex;
+            flex-direction: column;
+            border-radius: 18px;
+            overflow: hidden;
+            background: linear-gradient(180deg, #fbfdff 0%, #f2f8fc 100%);
+            box-shadow: 0 24px 80px rgba(6, 19, 38, 0.28);
+            border: 1px solid rgba(207, 226, 238, 0.85);
+        }
+
+        .seletor-pasta-topo {
+            padding: 18px 20px 14px;
+            background: linear-gradient(135deg, #0f172a, #0b6e84);
+            color: #f8fafc;
+        }
+
+        .seletor-pasta-topo h3 {
+            margin: 0;
+            font-size: 18px;
+            font-weight: 800;
+        }
+
+        .seletor-pasta-topo p {
+            margin: 4px 0 0;
+            font-size: 13px;
+            color: rgba(248, 250, 252, 0.82);
+        }
+
+        .seletor-pasta-barra {
+            display: grid;
+            grid-template-columns: auto 1fr auto;
+            gap: 12px;
+            align-items: center;
+            padding: 14px 20px;
+            border-bottom: 1px solid #d9e7f0;
+            background: rgba(255, 255, 255, 0.88);
+        }
+
+        .seletor-pasta-caminho {
+            min-height: 44px;
+            display: flex;
+            align-items: center;
+            padding: 10px 12px;
+            border-radius: 12px;
+            background: #eef6fb;
+            border: 1px solid #d6e7f2;
+            font-size: 13px;
+            color: #334155;
+            word-break: break-all;
+        }
+
+        .seletor-pasta-corpo {
+            padding: 18px 20px;
+            overflow: auto;
+        }
+
+        .seletor-pasta-lista {
+            display: grid;
+            gap: 10px;
+        }
+
+        .seletor-pasta-item {
+            display: grid;
+            grid-template-columns: 1fr auto;
+            gap: 14px;
+            align-items: center;
+            border: 1px solid #d7e6f2;
+            background: rgba(255, 255, 255, 0.96);
+            border-radius: 14px;
+            padding: 14px 16px;
+        }
+
+        .seletor-pasta-item:hover {
+            border-color: #aacde1;
+            box-shadow: 0 10px 24px rgba(13, 42, 71, 0.08);
+        }
+
+        .seletor-pasta-item-titulo {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-weight: 800;
+            color: #0f172a;
+        }
+
+        .seletor-pasta-icone {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: #dff4ec;
+            color: #0c7a5d;
+            font-size: 18px;
+            flex-shrink: 0;
+        }
+
+        .seletor-pasta-acoes {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            justify-content: flex-end;
+        }
+
+        .seletor-pasta-vazio {
+            color: #475467;
+            font-size: 14px;
+            padding: 18px;
+            text-align: center;
+            border: 1px dashed #c8dae6;
+            border-radius: 14px;
+            background: rgba(255, 255, 255, 0.7);
+        }
+
+        .seletor-pasta-rodape {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            padding: 14px 20px 18px;
+            border-top: 1px solid #d9e7f0;
+            background: rgba(255, 255, 255, 0.92);
+        }
+
+        @media (max-width: 767px) {
+            .seletor-pasta-barra,
+            .seletor-pasta-item,
+            .seletor-pasta-rodape {
+                grid-template-columns: 1fr;
+                flex-direction: column;
+                align-items: stretch;
+            }
+
+            .seletor-pasta-acoes {
+                justify-content: stretch;
+            }
+
+            .seletor-pasta-acoes .btn {
+                width: 100%;
+            }
         }
 
         .stats-pill {
@@ -1144,14 +1612,14 @@ foreach ($grupos as $similares) {
         <div class="alert alert-info panel fade-in"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
     <?php endif; ?>
 
-    <nav class="menu-operacoes fade-in" aria-label="Operacoes principais">
-        <button type="button" class="menu-operacoes-item ativo" data-operacao="comparar">Comparar</button>
-        <button type="button" class="menu-operacoes-item" data-operacao="compactar">Compactar</button>
-        <button type="button" class="menu-operacoes-item" data-operacao="config">Config</button>
-        <button type="button" class="menu-operacoes-item" data-operacao="renomear">Renomear</button>
+    <nav class="menu-operacoes fade-in" aria-label="Operacoes principais" data-aba-inicial="<?= htmlspecialchars($abaAtiva, ENT_QUOTES, 'UTF-8') ?>">
+        <button type="button" class="menu-operacoes-item <?= $abaAtiva === 'comparar' ? 'ativo' : '' ?>" data-operacao="comparar">Comparar</button>
+        <button type="button" class="menu-operacoes-item <?= $abaAtiva === 'compactar' ? 'ativo' : '' ?>" data-operacao="compactar">Compactar</button>
+        <button type="button" class="menu-operacoes-item <?= $abaAtiva === 'config' ? 'ativo' : '' ?>" data-operacao="config">Config</button>
+        <button type="button" class="menu-operacoes-item <?= $abaAtiva === 'renomear' ? 'ativo' : '' ?>" data-operacao="renomear">Renomear</button>
     </nav>
 
-    <section class="painel-operacao ativo" id="painelOperacaoComparar" data-operacao="comparar">
+    <section class="painel-operacao <?= $abaAtiva === 'comparar' ? 'ativo' : '' ?>" id="painelOperacaoComparar" data-operacao="comparar">
     <section class="panel p-4 mb-4 fade-in" aria-labelledby="titulo-analise">
         <h2 id="titulo-analise" class="h5 mb-3">Painel de analise</h2>
         <form method="POST" class="row g-3 align-items-end" id="formAnalise" onsubmit="return iniciarAnaliseVisual(event);">
@@ -1159,7 +1627,10 @@ foreach ($grupos as $similares) {
 
             <div class="col-12 col-lg-8">
                 <label class="form-label fw-semibold" for="diretorio">Diretorio das imagens</label>
-                <input type="text" id="diretorio" name="diretorio" class="form-control" required placeholder="C:/imagens" value="<?= htmlspecialchars($diretorioAtual, ENT_QUOTES, 'UTF-8') ?>">
+                <div class="input-group">
+                    <input type="text" id="diretorio" name="diretorio" class="form-control" required placeholder="C:/imagens" value="<?= htmlspecialchars($diretorioAtual, ENT_QUOTES, 'UTF-8') ?>">
+                    <button type="button" class="btn btn-outline-secondary btn-selecionar-pasta" data-input-destino="diretorio">Selecionar pasta</button>
+                </div>
             </div>
 
             <div class="col-6 col-lg-2">
@@ -1321,27 +1792,93 @@ foreach ($grupos as $similares) {
     <?php endif; ?>
     </section>
 
-    <section class="painel-operacao" id="painelOperacaoCompactar" data-operacao="compactar">
-        <div class="panel painel-placeholder fade-in">
-            <h2>Compactar</h2>
-            <p>Esta opcao sera preparada em uma etapa separada. O menu ja esta reservado para concentrar a compactacao aqui depois.</p>
+    <section class="painel-operacao <?= $abaAtiva === 'compactar' ? 'ativo' : '' ?>" id="painelOperacaoCompactar" data-operacao="compactar">
+        <div class="panel p-4 mb-4 fade-in">
+            <h2 class="h5 mb-3">Painel de compactacao</h2>
+            <form method="POST" class="row g-3 align-items-end" id="formCompactacao" onsubmit="return iniciarCompactacaoVisual(event);">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                <input type="hidden" name="acao" value="compactar">
+
+                <div class="col-12 col-lg-7">
+                    <label class="form-label fw-semibold" for="diretorioCompactar">Diretorio das imagens</label>
+                    <div class="input-group">
+                        <input type="text" id="diretorioCompactar" name="diretorio" class="form-control" required placeholder="C:/imagens" value="<?= htmlspecialchars($diretorioAtual, ENT_QUOTES, 'UTF-8') ?>">
+                        <button type="button" class="btn btn-outline-secondary btn-selecionar-pasta" data-input-destino="diretorioCompactar">Selecionar pasta</button>
+                    </div>
+                </div>
+
+                <div class="col-12 col-md-4 col-lg-3">
+                    <label class="form-label fw-semibold" for="nivelCompactacao">Nivel de compactacao</label>
+                    <select id="nivelCompactacao" name="nivel_compactacao" class="form-select">
+                        <option value="leve" <?= $nivelCompactacaoAtual === 'leve' ? 'selected' : '' ?>>Leve</option>
+                        <option value="medio" <?= $nivelCompactacaoAtual === 'medio' ? 'selected' : '' ?>>Medio</option>
+                        <option value="alto" <?= $nivelCompactacaoAtual === 'alto' ? 'selected' : '' ?>>Alto</option>
+                    </select>
+                </div>
+
+                <div class="col-12 col-md-4 col-lg-2 d-grid">
+                    <button class="btn btn-primary btn-analise" type="submit" id="btnCompactarExecutar" onclick="return confirm('Gerar imagens compactadas com sufixo _compress neste diretorio?');">Compactar</button>
+                </div>
+
+                <div class="col-12 progress-analise" id="progressCompactacaoWrap">
+                    <div class="d-flex justify-content-between mb-1">
+                        <small class="fw-semibold">Processando compactacao...</small>
+                        <small id="progressCompactacaoTexto">0%</small>
+                    </div>
+                    <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressCompactacaoBarraWrap">
+                        <div class="progress-bar progress-bar-striped progress-bar-animated" id="progressCompactacaoBarra" style="width: 0%"></div>
+                    </div>
+                    <div class="small mt-2" id="statusCompactacaoTexto">Preparando compactacao...</div>
+                    <div class="detalhes-progresso" id="detalhesCompactacaoTexto">Aguardando inicio.</div>
+                </div>
+
+                <div class="col-12">
+                    <div class="alert alert-light border mb-0">
+                        O arquivo original e preservado. A saida e gerada com o mesmo nome e sufixo _compress antes da extensao, por exemplo: foto.jpg vira foto_compress.jpg.
+                    </div>
+                </div>
+            </form>
         </div>
     </section>
 
-    <section class="painel-operacao" id="painelOperacaoConfig" data-operacao="config">
+    <section class="painel-operacao <?= $abaAtiva === 'config' ? 'ativo' : '' ?>" id="painelOperacaoConfig" data-operacao="config">
         <div class="panel painel-placeholder fade-in">
             <h2>Config</h2>
             <p>Area reservada para configuracoes futuras do sistema.</p>
         </div>
     </section>
 
-    <section class="painel-operacao" id="painelOperacaoRenomear" data-operacao="renomear">
+    <section class="painel-operacao <?= $abaAtiva === 'renomear' ? 'ativo' : '' ?>" id="painelOperacaoRenomear" data-operacao="renomear">
         <div class="panel painel-placeholder fade-in">
             <h2>Renomear</h2>
             <p>Area reservada para recursos futuros de renomeacao.</p>
         </div>
     </section>
 </main>
+
+<div class="seletor-pasta-overlay" id="seletorPastaOverlay" aria-hidden="true">
+    <div class="seletor-pasta-modal" role="dialog" aria-modal="true" aria-label="Selecionar pasta">
+        <div class="seletor-pasta-topo">
+            <h3>Selecionar pasta</h3>
+            <p>Navegue pelas pastas e escolha o diretorio que deseja usar.</p>
+        </div>
+
+        <div class="seletor-pasta-barra">
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="btnSeletorPastaVoltar">Voltar</button>
+            <div class="seletor-pasta-caminho" id="seletorPastaAtual">Raizes do sistema</div>
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="btnSeletorPastaFechar">Fechar</button>
+        </div>
+
+        <div class="seletor-pasta-corpo">
+            <div class="seletor-pasta-lista" id="seletorPastaLista"></div>
+        </div>
+
+        <div class="seletor-pasta-rodape">
+            <div class="seletor-pasta-caminho" id="seletorPastaSelecionada">Selecione uma pasta na lista.</div>
+            <button type="button" class="btn btn-primary" id="btnSeletorPastaConfirmar">Usar esta pasta</button>
+        </div>
+    </div>
+</div>
 
 <div class="lightbox-overlay" id="lightboxOverlay" aria-hidden="true">
     <div class="lightbox-conteudo" role="dialog" aria-modal="true" aria-label="Imagem ampliada">
@@ -1619,6 +2156,126 @@ async function iniciarAnaliseVisual(evento) {
     return false;
 }
 
+async function iniciarCompactacaoVisual(evento) {
+    if (!evento || !evento.target) {
+        return true;
+    }
+
+    var form = evento.target;
+    if (!form || form.id !== 'formCompactacao') {
+        return true;
+    }
+
+    evento.preventDefault();
+
+    var wrap = document.getElementById('progressCompactacaoWrap');
+    var barra = document.getElementById('progressCompactacaoBarra');
+    var texto = document.getElementById('progressCompactacaoTexto');
+    var status = document.getElementById('statusCompactacaoTexto');
+    var detalhes = document.getElementById('detalhesCompactacaoTexto');
+    var progressWrap = document.getElementById('progressCompactacaoBarraWrap');
+    var btn = document.getElementById('btnCompactarExecutar');
+
+    if (!wrap || !barra || !texto || !status || !detalhes || !progressWrap || !btn) {
+        return true;
+    }
+
+    wrap.style.display = 'block';
+    barra.style.width = '2%';
+    texto.textContent = '2%';
+    progressWrap.setAttribute('aria-valuenow', '2');
+    status.textContent = 'Iniciando compactacao...';
+    detalhes.textContent = 'Preparando leitura das imagens...';
+    btn.disabled = true;
+    btn.textContent = 'Compactando...';
+
+    var dadosBase = new FormData(form);
+
+    function aguardarRepaint() {
+        return new Promise(function (resolve) {
+            window.requestAnimationFrame(function () {
+                resolve();
+            });
+        });
+    }
+
+    async function requisitarLote(acaoLote) {
+        var dados = new FormData();
+        dadosBase.forEach(function (valor, chave) {
+            dados.append(chave, valor);
+        });
+        dados.set('acao', acaoLote);
+
+        var resposta = await fetch('index.php', {
+            method: 'POST',
+            body: dados,
+            headers: {
+                'X-Requested-With': 'fetch'
+            }
+        });
+
+        if (!resposta.ok) {
+            throw new Error('Falha ao processar lote de compactacao.');
+        }
+
+        return await resposta.json();
+    }
+
+    function atualizarTela(retorno) {
+        var p = Number(retorno.percentual || 0);
+        p = Math.max(0, Math.min(100, p));
+
+        barra.style.width = p + '%';
+        texto.textContent = p + '%';
+        progressWrap.setAttribute('aria-valuenow', String(p));
+        status.textContent = retorno.mensagem || 'Compactando imagens...';
+
+        detalhes.textContent = (retorno.detalhes || 'Lote em execucao')
+            + ' | processados: ' + Number(retorno.processados || 0) + '/' + Number(retorno.total || 0)
+            + ' | compactadas: ' + Number(retorno.compactadas || 0)
+            + ' | sem ganho: ' + Number(retorno.sem_ganho || 0)
+            + ' | falhas: ' + Number(retorno.falhas || 0)
+            + ' | economia: ' + String(retorno.economia_total_formatada || '0 B');
+    }
+
+    try {
+        var retorno = await requisitarLote('compactar_lote_iniciar');
+
+        while (true) {
+            if (!retorno || retorno.ok === false) {
+                throw new Error(retorno && retorno.mensagem ? retorno.mensagem : 'Erro ao compactar imagens em lotes.');
+            }
+
+            atualizarTela(retorno);
+            await aguardarRepaint();
+
+            if (retorno.done) {
+                barra.style.width = '100%';
+                texto.textContent = '100%';
+                progressWrap.setAttribute('aria-valuenow', '100');
+                status.textContent = 'Compactacao concluida. Atualizando painel...';
+                window.location.href = retorno.redirect || 'index.php';
+                break;
+            }
+
+            await new Promise(function (resolve) { setTimeout(resolve, 30); });
+            retorno = await requisitarLote('compactar_lote_proximo');
+        }
+    } catch (erro) {
+        var campoAcao = form.querySelector('input[name="acao"]');
+        if (campoAcao) {
+            campoAcao.value = 'compactar';
+        }
+        btn.disabled = true;
+        btn.textContent = 'Compactando (compatibilidade)...';
+        status.textContent = 'Progresso em tempo real indisponivel. Continuando em modo compatibilidade...';
+        detalhes.textContent = 'A compactacao continua ativa sem atualizacao visual em tempo real.';
+        form.submit();
+    }
+
+    return false;
+}
+
 function configurarLightbox() {
     var overlay = document.getElementById('lightboxOverlay');
     var img = document.getElementById('lightboxImagem');
@@ -1661,6 +2318,7 @@ function configurarLightbox() {
 }
 
 function configurarMenuOperacoes() {
+    var menu = document.querySelector('.menu-operacoes');
     var botoes = document.querySelectorAll('.menu-operacoes-item');
     var paineis = document.querySelectorAll('.painel-operacao');
 
@@ -1682,6 +2340,146 @@ function configurarMenuOperacoes() {
         botao.addEventListener('click', function () {
             ativarOperacao(botao.dataset.operacao || 'comparar');
         });
+    });
+
+    ativarOperacao(menu && menu.dataset.abaInicial ? menu.dataset.abaInicial : 'comparar');
+}
+
+function configurarSeletorPastas() {
+    var overlay = document.getElementById('seletorPastaOverlay');
+    var lista = document.getElementById('seletorPastaLista');
+    var atual = document.getElementById('seletorPastaAtual');
+    var selecionada = document.getElementById('seletorPastaSelecionada');
+    var btnFechar = document.getElementById('btnSeletorPastaFechar');
+    var btnVoltar = document.getElementById('btnSeletorPastaVoltar');
+    var btnConfirmar = document.getElementById('btnSeletorPastaConfirmar');
+    var botoesAbrir = document.querySelectorAll('.btn-selecionar-pasta');
+    var csrf = document.querySelector('input[name="csrf_token"]');
+
+    if (!overlay || !lista || !atual || !selecionada || !btnFechar || !btnVoltar || !btnConfirmar || !botoesAbrir.length || !csrf) {
+        return;
+    }
+
+    var caminhoAtual = '';
+    var inputDestino = null;
+
+    function fechar() {
+        overlay.classList.remove('ativo');
+        overlay.setAttribute('aria-hidden', 'true');
+    }
+
+    function abrir() {
+        overlay.classList.add('ativo');
+        overlay.setAttribute('aria-hidden', 'false');
+    }
+
+    function definirSelecionada(caminho) {
+        caminhoAtual = caminho || '';
+        selecionada.textContent = caminhoAtual ? 'Selecionada: ' + caminhoAtual : 'Selecione uma pasta na lista.';
+    }
+
+    async function carregarDiretorios(caminho) {
+        lista.innerHTML = '<div class="seletor-pasta-vazio">Carregando pastas...</div>';
+
+        var dados = new FormData();
+        dados.set('acao', 'listar_diretorios');
+        dados.set('csrf_token', csrf.value);
+        dados.set('diretorio_navegacao', caminho || '');
+
+        var resposta = await fetch('index.php', {
+            method: 'POST',
+            body: dados,
+            headers: {
+                'X-Requested-With': 'fetch'
+            }
+        });
+
+        if (!resposta.ok) {
+            throw new Error('Falha ao listar diretorios.');
+        }
+
+        var json = await resposta.json();
+        if (!json.ok) {
+            throw new Error(json.mensagem || 'Nao foi possivel listar diretorios.');
+        }
+
+        atual.textContent = json.atual || 'Raizes do sistema';
+        btnVoltar.disabled = !json.atual;
+        btnVoltar.dataset.destino = json.pai || '';
+        definirSelecionada(json.atual || '');
+
+        lista.innerHTML = '';
+        if (!Array.isArray(json.itens) || !json.itens.length) {
+            lista.innerHTML = '<div class="seletor-pasta-vazio">Nenhuma subpasta disponivel neste nivel.</div>';
+            return;
+        }
+
+        json.itens.forEach(function (item) {
+            var linha = document.createElement('div');
+            linha.className = 'seletor-pasta-item';
+
+            var info = document.createElement('div');
+            info.innerHTML = ''
+                + '<div class="seletor-pasta-item-titulo"><span class="seletor-pasta-icone">📁</span><span>' + String(item.nome || item.caminho || '') + '</span></div>'
+                + '<div class="seletor-pasta-caminho">' + String(item.caminho || '') + '</div>';
+
+            var acoes = document.createElement('div');
+            acoes.className = 'seletor-pasta-acoes';
+
+            var btnEntrar = document.createElement('button');
+            btnEntrar.type = 'button';
+            btnEntrar.className = 'btn btn-outline-secondary btn-sm';
+            btnEntrar.textContent = 'Entrar';
+            btnEntrar.addEventListener('click', function () {
+                carregarDiretorios(String(item.caminho || ''));
+            });
+
+            var btnSelecionar = document.createElement('button');
+            btnSelecionar.type = 'button';
+            btnSelecionar.className = 'btn btn-primary btn-sm';
+            btnSelecionar.textContent = 'Selecionar';
+            btnSelecionar.addEventListener('click', function () {
+                definirSelecionada(String(item.caminho || ''));
+            });
+
+            acoes.appendChild(btnEntrar);
+            acoes.appendChild(btnSelecionar);
+            linha.appendChild(info);
+            linha.appendChild(acoes);
+            lista.appendChild(linha);
+        });
+    }
+
+    botoesAbrir.forEach(function (botao) {
+        botao.addEventListener('click', function () {
+            var idDestino = botao.dataset.inputDestino || '';
+            inputDestino = idDestino ? document.getElementById(idDestino) : null;
+            var caminhoInicial = inputDestino && inputDestino.value ? inputDestino.value : '';
+            abrir();
+            carregarDiretorios(caminhoInicial).catch(function (erro) {
+                lista.innerHTML = '<div class="seletor-pasta-vazio">' + String(erro.message || 'Erro ao carregar diretorios.') + '</div>';
+            });
+        });
+    });
+
+    btnVoltar.addEventListener('click', function () {
+        carregarDiretorios(btnVoltar.dataset.destino || '').catch(function (erro) {
+            lista.innerHTML = '<div class="seletor-pasta-vazio">' + String(erro.message || 'Erro ao voltar diretorio.') + '</div>';
+        });
+    });
+
+    btnConfirmar.addEventListener('click', function () {
+        if (inputDestino && caminhoAtual) {
+            inputDestino.value = caminhoAtual;
+        }
+        fechar();
+    });
+
+    btnFechar.addEventListener('click', fechar);
+    overlay.addEventListener('click', function (evento) {
+        if (evento.target === overlay) {
+            fechar();
+        }
     });
 }
 
@@ -1787,6 +2585,7 @@ document.addEventListener('DOMContentLoaded', function () {
     aplicarFiltroEOrdenacao();
     configurarLightbox();
     configurarMenuOperacoes();
+    configurarSeletorPastas();
 });
 </script>
 </body>
