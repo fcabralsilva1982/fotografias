@@ -317,6 +317,15 @@ function responderJsonAnalise(array $payload) {
     exit;
 }
 
+function definirFlash($mensagem, $tipo = 'info', $aba = 'comparar') {
+    $tiposPermitidos = ['info', 'success', 'danger'];
+    $abasPermitidas = ['comparar', 'compactar', 'config', 'renomear'];
+
+    $_SESSION['flash'] = (string) $mensagem;
+    $_SESSION['flash_tipo'] = in_array($tipo, $tiposPermitidos, true) ? $tipo : 'info';
+    $_SESSION['flash_aba'] = in_array($aba, $abasPermitidas, true) ? $aba : 'comparar';
+}
+
 function normalizarDiretorioNavegacao($diretorio) {
     $diretorio = trim((string) $diretorio);
     if ($diretorio === '') {
@@ -734,7 +743,7 @@ function processarProximoLoteCompactacao(array &$estado) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrfRecebido = (string) ($_POST['csrf_token'] ?? '');
     if (!hash_equals($csrfToken, $csrfRecebido)) {
-        $_SESSION['flash'] = 'Sessao expirada. Atualize a pagina e tente novamente.';
+        definirFlash('Sessao expirada. Atualize a pagina e tente novamente.', 'danger', $abaAtiva);
         header('Location: index.php');
         exit;
     }
@@ -819,9 +828,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['diretorio_analisado'] = $estado['diretorio'] ?? '';
             $_SESSION['threshold_analisado'] = (int) ($estado['threshold'] ?? 5);
             $_SESSION['aba_ativa'] = 'comparar';
-            $_SESSION['flash'] = 'Analise concluida em lotes de ' . TAMANHO_LOTE_ANALISE
+            definirFlash('Analise concluida em lotes de ' . TAMANHO_LOTE_ANALISE
                 . '. Grupos: ' . count($_SESSION['grupos'])
-                . '. Similares: ' . (int) ($estado['total_similares'] ?? 0) . '.';
+                . '. Similares: ' . (int) ($estado['total_similares'] ?? 0) . '.', 'info', 'comparar');
             unset($_SESSION['analise_lote']);
             unset($_SESSION['preview_lote_permitidos']);
         }
@@ -872,12 +881,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!empty($resultadoCompactacaoLote['done'])) {
             $_SESSION['diretorio_analisado'] = $estadoCompactacao['diretorio'] ?? '';
             $_SESSION['compactacao_nivel'] = $estadoCompactacao['nivel'] ?? 'medio';
-            $_SESSION['flash'] = 'Compactacao concluida. Compactadas: ' . (int) ($estadoCompactacao['compactadas'] ?? 0)
+            definirFlash('Compactacao concluida. Compactadas: ' . (int) ($estadoCompactacao['compactadas'] ?? 0)
                 . '. Geradas sem ganho: ' . (int) ($estadoCompactacao['sem_ganho'] ?? 0)
                 . '. Falhas: ' . (int) ($estadoCompactacao['falhas'] ?? 0)
                 . '. Economia total: ' . formatarBytes((int) ($estadoCompactacao['economia_total'] ?? 0))
                 . '. Nivel: ' . ucfirst((string) ($estadoCompactacao['nivel'] ?? 'medio'))
-                . '. Arquivos _compress sao salvos na mesma pasta da imagem original.';
+                . '. Arquivos _compress sao salvos na mesma pasta da imagem original.', 'success', 'compactar');
             unset($_SESSION['compactacao_lote']);
         }
 
@@ -896,7 +905,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $nivelCompactacaoAtual = $nivelCompactacao;
 
         if ($dir === '' || !is_dir($dir)) {
-            $_SESSION['flash'] = 'Diretorio invalido para compactacao.';
+            definirFlash('Diretorio invalido para compactacao.', 'danger', 'compactar');
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
             $_SESSION['aba_ativa'] = $abaAtiva;
             $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
@@ -906,7 +915,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $arquivos = listarImagensRecursivamente($dir);
         if (empty($arquivos)) {
-            $_SESSION['flash'] = 'Nenhuma imagem encontrada para compactar.';
+            definirFlash('Nenhuma imagem encontrada para compactar.', 'danger', 'compactar');
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
             $_SESSION['aba_ativa'] = $abaAtiva;
             $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
@@ -939,12 +948,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
         $_SESSION['aba_ativa'] = $abaAtiva;
         $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
-        $_SESSION['flash'] = 'Compactacao concluida. Compactadas: ' . $compactadas
+        definirFlash('Compactacao concluida. Compactadas: ' . $compactadas
             . '. Geradas sem ganho: ' . $semGanho
             . '. Falhas: ' . $falhas
             . '. Economia total: ' . formatarBytes($economiaTotal)
             . '. Nivel: ' . ucfirst($nivelCompactacaoAtual)
-            . '. Arquivos _compress sao salvos na mesma pasta da imagem original.';
+            . '. Arquivos _compress sao salvos na mesma pasta da imagem original.', 'success', 'compactar');
         header('Location: index.php');
         exit;
     }
@@ -1012,8 +1021,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
         $_SESSION['threshold_analisado'] = $thresholdAtual;
         $_SESSION['aba_ativa'] = 'comparar';
-        $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($resultadoAnalise['grupos'])
-            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
+        definirFlash('Analise concluida. Grupos: ' . count($resultadoAnalise['grupos'])
+            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.', 'info', 'comparar');
         session_write_close();
 
         $emitir([
@@ -1041,7 +1050,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if ($dir === '' || !is_dir($dir)) {
             $_SESSION['grupos'] = [];
-            $_SESSION['flash'] = 'Diretorio invalido para analise.';
+            definirFlash('Diretorio invalido para analise.', 'danger', 'comparar');
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
             $_SESSION['threshold_analisado'] = $thresholdAtual;
             header('Location: index.php');
@@ -1055,8 +1064,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['diretorio_analisado'] = $diretorioAtual;
         $_SESSION['threshold_analisado'] = $thresholdAtual;
         $_SESSION['aba_ativa'] = 'comparar';
-        $_SESSION['flash'] = 'Analise concluida. Grupos: ' . count($grupos)
-            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.';
+        definirFlash('Analise concluida. Grupos: ' . count($grupos)
+            . '. Similares: ' . (int) $resultadoAnalise['total_similares'] . '.', 'info', 'comparar');
         header('Location: index.php');
         exit;
     }
@@ -1125,7 +1134,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['filtro_distancia'] = $filtroDistanciaAtual;
         $_SESSION['ordenacao_cards'] = $ordenacaoAtual;
         $_SESSION['aba_ativa'] = 'comparar';
-        $_SESSION['flash'] = "Exclusao concluida. Apagadas: {$apagadas}. Falhas: {$falhas}.";
+        definirFlash("Exclusao concluida. Apagadas: {$apagadas}. Falhas: {$falhas}.", 'info', 'comparar');
         header('Location: index.php');
         exit;
     }
@@ -1133,7 +1142,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 $grupos = $_SESSION['grupos'] ?? [];
 $flash = $_SESSION['flash'] ?? null;
+${'flashTipo'} = $_SESSION['flash_tipo'] ?? 'info';
+${'flashAba'} = $_SESSION['flash_aba'] ?? $abaAtiva;
 unset($_SESSION['flash']);
+unset($_SESSION['flash_tipo']);
+unset($_SESSION['flash_aba']);
 
 $totalGrupos = count($grupos);
 $totalSimilares = 0;
@@ -1609,7 +1622,7 @@ foreach ($grupos as $similares) {
     </header>
 
     <?php if ($flash): ?>
-        <div class="alert alert-info panel fade-in <?= $abaAtiva !== 'comparar' && $abaAtiva !== 'compactar' ? 'd-none' : '' ?>" id="flashMensagem" data-flash-aba="<?= htmlspecialchars($abaAtiva, ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
+        <div class="alert alert-<?= htmlspecialchars($flashTipo, ENT_QUOTES, 'UTF-8') ?> panel fade-in <?= $flashAba !== $abaAtiva ? 'd-none' : '' ?>" id="flashMensagem" data-flash-aba="<?= htmlspecialchars($flashAba, ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
     <?php endif; ?>
 
     <nav class="menu-operacoes fade-in" aria-label="Operacoes principais" data-aba-inicial="<?= htmlspecialchars($abaAtiva, ENT_QUOTES, 'UTF-8') ?>">
