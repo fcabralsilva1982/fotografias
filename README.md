@@ -81,6 +81,30 @@ Atualmente o sistema compara e compacta estes formatos:
 
 O projeto foi usado e ajustado em ambiente Windows com Laragon. Tambem pode funcionar em outros ambientes PHP equivalentes.
 
+## Endurecimento para producao
+
+Este projeto nasceu para uso local. Antes de publicar em um servidor acessivel por terceiros, habilite pelo menos estas protecoes:
+
+- HTTPS obrigatorio no servidor web
+- autenticacao de acesso com as variaveis `APP_ADMIN_USER` e `APP_ADMIN_PASSWORD_HASH`
+- restricao das pastas permitidas com `APP_ALLOWED_BASE_DIRS`
+- permissoes do sistema operacional para que o usuario do PHP so leia e grave onde realmente precisa
+- logs do servidor e rotacao de sessoes
+
+Exemplo de configuracao de ambiente:
+
+```text
+APP_ADMIN_USER=admin
+APP_ADMIN_PASSWORD_HASH=$2y$10$coloque_aqui_um_hash_gerado_com_password_hash
+APP_ALLOWED_BASE_DIRS=C:\imagens\clientes;D:\acervo_publicado
+```
+
+Observacoes:
+
+- se `APP_ADMIN_PASSWORD_HASH` estiver vazio, a aplicacao fica sem login
+- se `APP_ALLOWED_BASE_DIRS` estiver vazio, a aplicacao aceita qualquer pasta acessivel pelo PHP
+- em producao, trate ambas as configuracoes como obrigatorias
+
 ### Configuracao importante para progresso em tempo real
 
 Se o ambiente usar FastCGI e o progresso em tempo real nao aparecer corretamente, verifique o arquivo `.user.ini` na raiz do projeto:
@@ -161,6 +185,8 @@ Isso reduz o custo de reprocessar imagens que nao mudaram entre uma execucao e o
 - a exibicao de imagens em `exibir.php` depende de autorizacao via sessao
 - a exclusao atua apenas sobre imagens similares presentes na sessao atual
 - a imagem original do grupo nao entra como candidata a exclusao
+- cookies de sessao usam `HttpOnly`, `SameSite=Lax` e `Secure` quando a aplicacao esta em HTTPS
+- a aplicacao envia cabecalhos de seguranca HTTP e pode limitar acesso por login e por diretorios-base permitidos
 
 ## Dicas de uso
 

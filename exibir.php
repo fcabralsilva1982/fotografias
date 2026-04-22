@@ -1,6 +1,15 @@
 <?php
 
-session_start();
+require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/funcoes.php';
+
+iniciarSessaoAplicacao();
+enviarCabecalhosSegurancaAplicacao();
+
+if (!aplicacaoAutenticada()) {
+    http_response_code(403);
+    exit;
+}
 
 if (!isset($_GET['img'])) {
     exit;
@@ -33,17 +42,22 @@ if (!isset($permitidos[$caminho])) {
     exit;
 }
 
-// segurança básica
-if (!file_exists($caminho)) {
+if (!caminhoPermitidoAplicacao($caminho, 'file') || !file_exists($caminho) || !is_readable($caminho)) {
     exit;
 }
 
-// detectar tipo da imagem
 $info = getimagesize($caminho);
 if (!$info || !isset($info['mime'])) {
     exit;
 }
-header("Content-Type: " . $info['mime']);
 
-// exibir imagem
+$tamanho = filesize($caminho);
+if ($tamanho === false) {
+    exit;
+}
+
+header('Content-Type: ' . $info['mime']);
+header('Cache-Control: private, no-store, no-cache, must-revalidate');
+header('Content-Length: ' . (string) $tamanho);
+
 readfile($caminho);

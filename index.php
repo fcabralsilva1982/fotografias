@@ -1,12 +1,18 @@
 <?php
-session_start();
-include 'funcoes.php';
+require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/funcoes.php';
+
+iniciarSessaoAplicacao();
+enviarCabecalhosSegurancaAplicacao();
 
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
 }
 
 $csrfToken = $_SESSION['csrf_token'];
+$autenticacaoObrigatoria = autenticacaoAplicacaoAtiva();
+$usuarioConfigurado = obterUsuarioLoginAplicacao();
+$usuarioAtual = $_SESSION['usuario_autenticado'] ?? '';
 
 $grupos = $_SESSION['grupos'] ?? [];
 $diretorioAtual = $_SESSION['diretorio_analisado'] ?? '';
@@ -343,6 +349,10 @@ function normalizarDiretorioNavegacao($diretorio) {
 }
 
 function listarRaizesDisponiveis() {
+    if (restricaoDiretoriosAtiva()) {
+        return obterDiretoriosBasePermitidos();
+    }
+
     $raizes = [];
 
     if (DIRECTORY_SEPARATOR === '\\') {
@@ -400,7 +410,7 @@ function listarDiretoriosNavegacao($diretorio) {
         ];
     }
 
-    if (!is_dir($diretorio) || !is_readable($diretorio)) {
+    if (!caminhoPermitidoAplicacao($diretorio, 'dir') || !is_dir($diretorio) || !is_readable($diretorio)) {
         return null;
     }
 
@@ -417,7 +427,7 @@ function listarDiretoriosNavegacao($diretorio) {
         }
 
         $caminho = $item->getPathname();
-        if (!is_readable($caminho)) {
+        if (!is_readable($caminho) || !caminhoPermitidoAplicacao($caminho, 'dir')) {
             continue;
         }
 
@@ -750,6 +760,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $acao = $_POST['acao'] ?? '';
 
+    if ($acao === 'login') {
+        $usuarioLogin = trim((string) ($_POST['usuario'] ?? ''));
+        $senhaLogin = (string) ($_POST['senha'] ?? '');
+
+        if (autenticacaoAplicacaoValida($usuarioLogin, $senhaLogin)) {
+            registrarAutenticacaoAplicacao($usuarioLogin);
+            definirFlash('Acesso autorizado com sucesso.', 'success', 'comparar');
+        } else {
+            definirFlash('Usuario ou senha invalidos.', 'danger', 'comparar');
+        }
+
+        header('Location: index.php');
+        exit;
+    }
+
+    if ($acao === 'logout') {
+        encerrarAutenticacaoAplicacao();
+        definirFlash('Sessao encerrada.', 'info', 'comparar');
+        header('Location: index.php');
+        exit;
+    }
+
+    if ($autenticacaoObrigatoria && !aplicacaoAutenticada()) {
+        http_response_code(403);
+        definirFlash('Autenticacao obrigatoria para continuar.', 'danger', 'comparar');
+        header('Location: index.php');
+        exit;
+    }
+
     if ($acao === 'listar_diretorios') {
         $diretorioNavegacao = normalizarDiretorioNavegacao($_POST['diretorio_navegacao'] ?? '');
         $dadosDiretorios = listarDiretoriosNavegacao($diretorioNavegacao);
@@ -781,11 +820,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $threshold = (int) ($_POST['threshold'] ?? 5);
             $threshold = max(0, min(10, $threshold));
 
-            if ($dir === '' || !is_dir($dir)) {
+            if ($dir === '' || !is_dir($dir) || !caminhoPermitidoAplicacao($dir, 'dir')) {
                 responderJsonAnalise([
                     'ok' => false,
                     'done' => true,
-                    'mensagem' => 'Diretorio invalido para analise.',
+                    'mensagem' => 'Diretorio invalido ou fora das pastas permitidas para analise.',
                 ]);
             }
 
@@ -853,11 +892,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $nivelCompactacao = 'medio';
             }
 
-            if ($dir === '' || !is_dir($dir)) {
+            if ($dir === '' || !is_dir($dir) || !caminhoPermitidoAplicacao($dir, 'dir')) {
                 responderJsonAnalise([
                     'ok' => false,
                     'done' => true,
-                    'mensagem' => 'Diretorio invalido para compactacao.',
+                    'mensagem' => 'Diretorio invalido ou fora das pastas permitidas para compactacao.',
                 ]);
             }
 
@@ -904,8 +943,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $abaAtiva = 'compactar';
         $nivelCompactacaoAtual = $nivelCompactacao;
 
-        if ($dir === '' || !is_dir($dir)) {
-            definirFlash('Diretorio invalido para compactacao.', 'danger', 'compactar');
+        if ($dir === '' || !is_dir($dir) || !caminhoPermitidoAplicacao($dir, 'dir')) {
+            definirFlash('Diretorio invalido ou fora das pastas permitidas para compactacao.', 'danger', 'compactar');
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
             $_SESSION['aba_ativa'] = $abaAtiva;
             $_SESSION['compactacao_nivel'] = $nivelCompactacaoAtual;
@@ -1005,10 +1044,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'mensagem' => 'Conexao de acompanhamento iniciada.',
         ]);
 
-        if ($dir === '' || !is_dir($dir)) {
+        if ($dir === '' || !is_dir($dir) || !caminhoPermitidoAplicacao($dir, 'dir')) {
             $emitir([
                 'type' => 'error',
-                'mensagem' => 'Diretorio invalido para analise.',
+                'mensagem' => 'Diretorio invalido ou fora das pastas permitidas para analise.',
             ]);
             exit;
         }
@@ -1048,9 +1087,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $diretorioAtual = $dir;
         $thresholdAtual = $threshold;
 
-        if ($dir === '' || !is_dir($dir)) {
+        if ($dir === '' || !is_dir($dir) || !caminhoPermitidoAplicacao($dir, 'dir')) {
             $_SESSION['grupos'] = [];
-            definirFlash('Diretorio invalido para analise.', 'danger', 'comparar');
+            definirFlash('Diretorio invalido ou fora das pastas permitidas para analise.', 'danger', 'comparar');
             $_SESSION['diretorio_analisado'] = $diretorioAtual;
             $_SESSION['threshold_analisado'] = $thresholdAtual;
             header('Location: index.php');
@@ -1097,12 +1136,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $falhas = 0;
 
         foreach ($selecionados as $arquivo) {
-            if (!is_string($arquivo) || !isset($permitidos[$arquivo])) {
+            if (!is_string($arquivo) || !isset($permitidos[$arquivo]) || !caminhoPermitidoAplicacao($arquivo, 'file')) {
                 continue;
             }
 
-                if (file_exists($arquivo) && is_file($arquivo) && is_writable($arquivo)) {
-                    if (unlink($arquivo)) {
+            if (file_exists($arquivo) && is_file($arquivo) && is_writable($arquivo)) {
+                if (unlink($arquivo)) {
                     $apagadas++;
                 } else {
                     $falhas++;
@@ -1152,6 +1191,52 @@ $totalGrupos = count($grupos);
 $totalSimilares = 0;
 foreach ($grupos as $similares) {
     $totalSimilares += count($similares);
+}
+
+if ($autenticacaoObrigatoria && !aplicacaoAutenticada()) {
+?>
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Acesso Protegido</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body { font-family: 'Manrope', sans-serif; min-height: 100vh; background: linear-gradient(160deg, #f7f1e6, #dcecf8); color: #1d2939; }
+        .login-card { max-width: 460px; border: 0; border-radius: 18px; box-shadow: 0 18px 48px rgba(8, 26, 46, 0.14); }
+    </style>
+</head>
+<body class="d-flex align-items-center justify-content-center p-4">
+    <main class="card login-card w-100">
+        <div class="card-body p-4 p-md-5">
+            <h1 class="h4 mb-2">Acesso protegido</h1>
+            <p class="text-secondary mb-4">Este ambiente exige autenticacao antes de analisar, excluir ou compactar arquivos do servidor.</p>
+            <?php if ($flash): ?>
+                <div class="alert alert-<?= htmlspecialchars($flashTipo, ENT_QUOTES, 'UTF-8') ?>"><?= htmlspecialchars($flash, ENT_QUOTES, 'UTF-8') ?></div>
+            <?php endif; ?>
+            <form method="POST">
+                <input type="hidden" name="acao" value="login">
+                <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                <div class="mb-3">
+                    <label class="form-label fw-semibold" for="usuarioLogin">Usuario</label>
+                    <input type="text" class="form-control" id="usuarioLogin" name="usuario" value="<?= htmlspecialchars($usuarioConfigurado, ENT_QUOTES, 'UTF-8') ?>" autocomplete="username" required>
+                </div>
+                <div class="mb-4">
+                    <label class="form-label fw-semibold" for="senhaLogin">Senha</label>
+                    <input type="password" class="form-control" id="senhaLogin" name="senha" autocomplete="current-password" required>
+                </div>
+                <button type="submit" class="btn btn-primary w-100">Entrar</button>
+            </form>
+        </div>
+    </main>
+</body>
+</html>
+<?php
+    exit;
 }
 ?>
 <!DOCTYPE html>
@@ -1615,6 +1700,13 @@ foreach ($grupos as $similares) {
                 <p class="mb-0">Analise, compare e exclua imagens sem sair da mesma tela.</p>
             </div>
             <div class="d-flex gap-2 flex-wrap">
+                <?php if ($autenticacaoObrigatoria && $usuarioAtual !== ''): ?>
+                    <form method="POST" class="d-inline-flex">
+                        <input type="hidden" name="acao" value="logout">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars($csrfToken, ENT_QUOTES, 'UTF-8') ?>">
+                        <button type="submit" class="btn btn-outline-light btn-sm">Sair (<?= htmlspecialchars($usuarioAtual, ENT_QUOTES, 'UTF-8') ?>)</button>
+                    </form>
+                <?php endif; ?>
                 <span class="stats-pill">Grupos: <?= (int) $totalGrupos ?></span>
                 <span class="stats-pill">Similares: <?= (int) $totalSimilares ?></span>
             </div>
@@ -1857,7 +1949,13 @@ foreach ($grupos as $similares) {
     <section class="painel-operacao <?= $abaAtiva === 'config' ? 'ativo' : '' ?>" id="painelOperacaoConfig" data-operacao="config">
         <div class="panel painel-placeholder fade-in">
             <h2>Config</h2>
-            <p>Area reservada para configuracoes futuras do sistema.</p>
+            <p class="mb-3">Resumo das protecoes habilitadas no ambiente atual.</p>
+            <ul class="mb-0">
+                <li>Autenticacao: <?= $autenticacaoObrigatoria ? 'ativa' : 'desativada' ?></li>
+                <li>Diretorios permitidos: <?= restricaoDiretoriosAtiva() ? htmlspecialchars(implode(' | ', obterDiretoriosBasePermitidos()), ENT_QUOTES, 'UTF-8') : 'nao configurados; o sistema aceita qualquer pasta acessivel pelo PHP' ?></li>
+                <li>Cookies de sessao: `HttpOnly`, `SameSite=Lax` e `Secure` quando acessado em HTTPS</li>
+                <li>Cabecalhos de seguranca HTTP: ativos</li>
+            </ul>
         </div>
     </section>
 
@@ -2396,8 +2494,16 @@ function configurarSeletorPastas() {
         selecionada.textContent = caminhoAtual ? 'Selecionada: ' + caminhoAtual : 'Selecione uma pasta na lista.';
     }
 
+    function renderizarMensagemLista(texto) {
+        lista.innerHTML = '';
+        var aviso = document.createElement('div');
+        aviso.className = 'seletor-pasta-vazio';
+        aviso.textContent = String(texto || '');
+        lista.appendChild(aviso);
+    }
+
     async function carregarDiretorios(caminho) {
-        lista.innerHTML = '<div class="seletor-pasta-vazio">Carregando pastas...</div>';
+        renderizarMensagemLista('Carregando pastas...');
 
         var dados = new FormData();
         dados.set('acao', 'listar_diretorios');
@@ -2428,7 +2534,7 @@ function configurarSeletorPastas() {
 
         lista.innerHTML = '';
         if (!Array.isArray(json.itens) || !json.itens.length) {
-            lista.innerHTML = '<div class="seletor-pasta-vazio">Nenhuma subpasta disponivel neste nivel.</div>';
+            renderizarMensagemLista('Nenhuma subpasta disponivel neste nivel.');
             return;
         }
 
@@ -2440,6 +2546,27 @@ function configurarSeletorPastas() {
             info.innerHTML = ''
                 + '<div class="seletor-pasta-item-titulo"><span class="seletor-pasta-icone">📁</span><span>' + String(item.nome || item.caminho || '') + '</span></div>'
                 + '<div class="seletor-pasta-caminho">' + String(item.caminho || '') + '</div>';
+
+            info.innerHTML = '';
+
+            var titulo = document.createElement('div');
+            titulo.className = 'seletor-pasta-item-titulo';
+
+            var icone = document.createElement('span');
+            icone.className = 'seletor-pasta-icone';
+            icone.textContent = 'Pasta';
+
+            var nome = document.createElement('span');
+            nome.textContent = String(item.nome || item.caminho || '');
+
+            var caminhoInfo = document.createElement('div');
+            caminhoInfo.className = 'seletor-pasta-caminho';
+            caminhoInfo.textContent = String(item.caminho || '');
+
+            titulo.appendChild(icone);
+            titulo.appendChild(nome);
+            info.appendChild(titulo);
+            info.appendChild(caminhoInfo);
 
             var acoes = document.createElement('div');
             acoes.className = 'seletor-pasta-acoes';
@@ -2475,14 +2602,14 @@ function configurarSeletorPastas() {
             var caminhoInicial = inputDestino && inputDestino.value ? inputDestino.value : '';
             abrir();
             carregarDiretorios(caminhoInicial).catch(function (erro) {
-                lista.innerHTML = '<div class="seletor-pasta-vazio">' + String(erro.message || 'Erro ao carregar diretorios.') + '</div>';
+                renderizarMensagemLista(erro.message || 'Erro ao carregar diretorios.');
             });
         });
     });
 
     btnVoltar.addEventListener('click', function () {
         carregarDiretorios(btnVoltar.dataset.destino || '').catch(function (erro) {
-            lista.innerHTML = '<div class="seletor-pasta-vazio">' + String(erro.message || 'Erro ao voltar diretorio.') + '</div>';
+            renderizarMensagemLista(erro.message || 'Erro ao voltar diretorio.');
         });
     });
 

@@ -60,7 +60,14 @@ function gerarHashesComCache(array $arquivos, &$cache) {
 }
 
 function carregarImagemParaGD($caminho) {
-    if (!is_string($caminho) || $caminho === '' || !file_exists($caminho) || !is_file($caminho) || !is_readable($caminho)) {
+    if (
+        !is_string($caminho)
+        || $caminho === ''
+        || !caminhoPermitidoAplicacao($caminho, 'file')
+        || !file_exists($caminho)
+        || !is_file($caminho)
+        || !is_readable($caminho)
+    ) {
         return null;
     }
 
@@ -136,7 +143,7 @@ function gerarDHash($caminho) {
 }
 
 function listarImagensRecursivamente($diretorio, $extensoesPermitidas = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp']) {
-    if (!is_dir($diretorio)) {
+    if (!caminhoPermitidoAplicacao($diretorio, 'dir') || !is_dir($diretorio)) {
         return [];
     }
 
@@ -247,7 +254,7 @@ function obterInfoImagem($caminho) {
         'modificado_ts' => 0,
     ];
 
-    if (!file_exists($caminho)) {
+    if (!caminhoPermitidoAplicacao($caminho, 'file') || !file_exists($caminho)) {
         return $info;
     }
 
@@ -374,12 +381,23 @@ function compactarImagem($caminho, $nivel = 'medio') {
         'nivel' => normalizarNivelCompactacao($nivel),
     ];
 
-    if (!is_string($caminho) || $caminho === '' || !file_exists($caminho) || !is_file($caminho) || !is_readable($caminho)) {
+    if (
+        !is_string($caminho)
+        || $caminho === ''
+        || !caminhoPermitidoAplicacao($caminho, 'file')
+        || !file_exists($caminho)
+        || !is_file($caminho)
+        || !is_readable($caminho)
+    ) {
         return $resultado;
     }
 
     $destino = obterCaminhoImagemCompactada($caminho);
     $resultado['destino'] = $destino;
+
+    if (!caminhoPermitidoAplicacao(dirname($destino), 'dir')) {
+        return $resultado;
+    }
 
     $diretorioDestino = dirname($destino);
     if (!is_dir($diretorioDestino) || !is_writable($diretorioDestino)) {
